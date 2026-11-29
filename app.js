@@ -1,4 +1,4 @@
-/* HIDDEN SIDE v0.4.19 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
+/* HIDDEN SIDE v0.4.20 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -278,9 +278,21 @@ const FRAGMENT_SHADER = `
     vec2 flow = vec2(noise2(field*1.35+t*0.28)-0.5,
                      noise2(field*1.28+12.8-t*0.25)-0.5);
     float baseDisp = 0.0012 + e*0.0082 + variant*0.0015;
-    vec2 displaced = uv + flow*baseDisp*(0.22+u_drift*0.70);
+    // Keep the original field, but let each material resist deformation differently.
+    float materialMobility = 1.0;
+    if(u_mode<0.5) materialMobility = 0.78;
+    else if(u_mode<1.5) materialMobility = 0.52;
+    else if(u_mode<2.5) materialMobility = 0.38;
+    else if(u_mode<3.5) materialMobility = 1.12;
+    vec2 displaced = uv + flow*baseDisp*(0.22+u_drift*0.70)*materialMobility;
+    if(u_mode<0.5) {
+      float bedPhase = axis.y*(7.0+4.0*d)+medium*1.9+structureField*1.2;
+      float layer = 0.5+0.5*sin(bedPhase);
+      float shear = (n-0.5)*(0.35+0.65*layer);
+      displaced += vec2(ca,-sa)*shear*(0.0015+0.0055*e)*(0.55+0.45*variant)*(0.30+0.70*u_drift);
+    }
     displaced += flow*gesture*(0.013 + kinetic*0.030 + variant*0.006);
-    displaced += vec2(flow.y, -flow.x)*structureField*(0.0022+e*0.0038);
+    displaced += vec2(flow.y, -flow.x)*structureField*(0.0022+e*0.0038)*materialMobility;
     float incident = 0.0;
     if (u_accident.x>0.001) {
       vec2 incidentDelta = (uv-u_accident.zw)*aspect;
@@ -339,6 +351,7 @@ const FRAGMENT_SHADER = `
       float bedding = sin(axis.y*(7.0+4.0*d) + medium*1.9 + structureField*1.2);
       float fractureNoise = noise2(uv*vec2(2.1,5.1)+vec2(t*(0.04+0.01*variant),u_seed*0.19));
       float fault = smoothstep(0.47-0.02*variant,0.66,fractureNoise+outline*(0.04+0.04*variant));
+      float compression = (0.5+0.5*bedding)*(0.65+0.35*medium);
       float stratum = l + structureField*(0.10+0.07*e) + (organ-0.5)*(0.10+0.18*e+0.05*variant)
                     + bedding*(0.06+0.06*d) + (fault-0.5)*e*(0.08+0.07*variant) + (micro-0.5)*e*0.02;
       stratum += gesture*(0.05+0.06*e)*(0.4+fault*0.6);
@@ -353,6 +366,7 @@ const FRAGMENT_SHADER = `
       color = mix(color,chalk,b);
       float seamLight = top*(smoothstep(0.34,0.72,medium)*0.44 + outline*(0.16+0.08*variant));
       color = mix(color,mineral,sat(seamLight)*(0.34+0.12*variant));
+      color = mix(color,stone,compression*fault*(1.0-b)*e*0.11);
       color = mix(color,vec3(0.018,0.018,0.022),outline*(0.34+0.10*d));
       color += (micro-0.5)*(0.020+0.015*variant)*e;
       color = mix(color, vec3(l), 0.05);
@@ -371,7 +385,7 @@ const FRAGMENT_SHADER = `
       if(variant>0.5) {
         float seamNoise = fbm(axis*vec2(1.0,2.8)+vec2(t*0.04,u_seed*0.10));
         float seam = smoothstep(0.62,0.79,seamNoise + structureRidge*0.14 + outline*0.05);
-        vec2 slipVec = vec2(0.004+0.012*e,-0.002-0.006*e);
+        vec2 slipVec = vec2(ca,-sa)*(0.004+0.012*e)+vec2(sa,ca)*(-0.002-0.006*e);
         vec3 slipSample = src(clamp(displaced + slipVec*seam + flow*0.003, vec2(0.001), vec2(0.999)));
         color = mix(color, slipSample*vec3(0.90,0.86,0.92), seam*(0.06+0.10*e));
         color = mix(color, vec3(0.10,0.05,0.16), seam*(0.07+0.08*e));
@@ -387,7 +401,7 @@ const FRAGMENT_SHADER = `
       color = mix(neg, vec3(0.92,0.94,0.96), 0.03+0.05*variant);
       float silver = smoothstep(0.24,0.76,l)*(1.0-smoothstep(0.74,0.96,l));
       color = mix(color, vec3(0.42,0.36,0.38), silver*(0.05+0.08*d));
-      float latentCenter = 0.43 + 0.08*noise2(vec2(t*0.06+u_seed,4.1)) + structureField*0.04;
+      float latentCenter = 0.43 + 0.08*noise2(vec2(t*0.06+u_seed,4.1)) + structureField*0.04 + (medium-0.5)*e*(0.045+0.085*variant);
       float latent = exp(-pow((l-latentCenter)/(0.09+0.02*variant), 2.0));
       latent *= (0.10+0.16*e+0.08*variant);
       color = mix(color, mix(vec3(0.95,0.95,0.91), vec3(0.98,0.98,0.95), variant), latent);
@@ -404,7 +418,8 @@ const FRAGMENT_SHADER = `
       if(variant>0.5) {
         float bleach = smoothstep(0.60,0.96,l+outline*0.15);
         float solar = smoothstep(0.36,0.56,l) * (1.0-smoothstep(0.56,0.74,l));
-        color = mix(color, vec3(0.985,0.985,0.97), bleach*(0.10+0.18*e));
+        float chemicalFront = smoothstep(0.36,0.70,l+(medium-0.5)*0.32+structureField*0.07);
+        color = mix(color, vec3(0.985,0.985,0.97), bleach*(0.10+0.18*e)*(0.78+0.42*chemicalFront));
         color = mix(color, vec3(0.14,0.16,0.22), solar*(0.08+0.12*e));
       }
       if(macro>0.5) {
@@ -416,7 +431,12 @@ const FRAGMENT_SHADER = `
       float angle = t*(0.13+0.04*variant)+u_seed*0.07;
       vec3 lightDirection = normalize(vec3(-0.58*cos(angle)-0.20,
                                             0.44*sin(angle*0.74+0.6)+0.22,0.80));
-      vec3 normal = normalize(vec3(-gx*(2.8+d*5.6+1.0*variant),-gy*(2.8+d*5.6+1.0*variant),0.62+0.12*(1.0-d)));
+      // Fine relief and a wider form gradient share the original light model.
+      vec2 wideStep = stepUV*3.0;
+      float wideX = (lum(src(displaced+vec2(wideStep.x,0.0)))-lum(src(displaced-vec2(wideStep.x,0.0))))/3.0;
+      float wideY = (lum(src(displaced+vec2(0.0,wideStep.y)))-lum(src(displaced-vec2(0.0,wideStep.y))))/3.0;
+      vec2 slope = mix(vec2(gx,gy),vec2(wideX,wideY),0.20+0.20*variant);
+      vec3 normal = normalize(vec3(-slope*(2.8+d*5.6+1.0*variant),0.62+0.12*(1.0-d)));
       float light = sat(dot(normal,lightDirection)*0.56+0.38);
       vec3 baseStone = mix(vec3(0.12,0.12,0.14), vec3(0.70,0.67,0.63), light);
       float elevation = l + (organ-0.5)*(0.05+0.06*variant)*e + gesture*(0.04+0.05*e) + structureField*0.06;
@@ -433,6 +453,8 @@ const FRAGMENT_SHADER = `
         float prism = smoothstep(0.18,0.46,edge) * smoothstep(0.42,0.86,light);
         color += vec3(0.14,0.10,0.20) * prism * (0.05+0.11*e);
         color += vec3(0.06,0.11,0.16) * prism * (0.04+0.08*d);
+        float broadRim = smoothstep(0.025,0.14,length(vec2(wideX,wideY)))*(1.0-outline*0.65);
+        color += vec3(0.10,0.13,0.19)*broadRim*(0.035+0.065*e);
       }
       if(macro>0.5) {
         float snap = smoothstep(0.62,0.90,noise2(floor(uv*vec2(20.0,14.0))+u_seed));
@@ -485,8 +507,12 @@ const FRAGMENT_SHADER = `
         color = mix(color, vec3(0.90,0.86,0.92), hollowMask*(0.03+0.06*variant));
       }
       if(u_historyMix>0.5) {
-        vec3 residue = past(uv+flow*(0.003+0.010*e+0.010*variant));
-        float pooling = (0.24+0.14*d+0.12*variant)*u_memory*(0.92+0.08*outline);
+        // Stain follows contours; film can slip across them.
+        vec2 tangent = vec2(-gy,gx)/(length(vec2(gx,gy))+0.04);
+        vec2 seepDirection = mix(flow,tangent*dot(flow,tangent),outline*(1.0-0.65*variant)*0.65);
+        vec3 residue = past(uv+seepDirection*(0.003+0.010*e+0.010*variant));
+        float affinity = mix(0.88+0.20*(1.0-l),0.90+0.18*l,variant);
+        float pooling = (0.24+0.14*d+0.12*variant)*u_memory*(0.92+0.08*outline)*affinity;
         color = mix(color,residue,pooling);
       }
     } else {
@@ -567,7 +593,8 @@ const FRAGMENT_SHADER = `
     }
 
 
-    float opticWeight = (0.03 + 0.10*u_drift) * (0.55 + 0.45*variant) * (u_mode>3.5 ? 1.16 : 1.0);
+    float opticAffinity = u_mode<0.5 ? 0.70 : u_mode<1.5 ? 1.05 : u_mode<2.5 ? 0.48 : u_mode<3.5 ? 0.90 : 1.16;
+    float opticWeight = (0.03 + 0.10*u_drift) * (0.55 + 0.45*variant) * opticAffinity;
     float leakSweep = smoothstep(0.74, 0.98, 0.5 + 0.5*sin(uv.x*1.9 + uv.y*0.8 + t*0.10 + u_seed*0.13));
     vec3 leakColor = mix(vec3(0.10,0.16,0.28), vec3(0.92,0.46,0.20), 0.5 + 0.5*sin(t*0.05 + u_seed*0.07));
     color += leakColor * leakSweep * opticWeight * smoothstep(0.36,0.92,organ);
@@ -577,7 +604,8 @@ const FRAGMENT_SHADER = `
                       src(clamp(displaced-vec2(0.0,bleedStep.y),vec2(0.001),vec2(0.999))).b);
     color = mix(color, bleed, opticWeight * 0.12 * smoothstep(0.40,0.88,l+outline*0.08));
 
-    float retroWeight = (0.018 + 0.040*e + 0.020*u_drift) * (u_mode>3.5 ? 1.15 : 1.0);
+    float retroAffinity = u_mode<0.5 ? 0.65 : u_mode<1.5 ? 0.60 : u_mode<2.5 ? 0.40 : u_mode<3.5 ? 0.55 : 1.15;
+    float retroWeight = (0.018 + 0.040*e + 0.020*u_drift) * retroAffinity;
     float scan = 0.5 + 0.5*sin(uv.y*u_resolution.y*0.78 + t*0.70 + u_seed*0.3);
     float lineMask = mix(1.0, 0.985 + 0.015*scan, retroWeight);
     color *= lineMask;
@@ -646,13 +674,16 @@ const FRAGMENT_SHADER = `
     }
     float cl = lum(color);
     float srcLift = 0.18 + 0.72*l;
-    float clampMix = 0.12 + 0.04*(1.0-variant);
+    float clampMix = (0.12 + 0.04*(1.0-variant))*(u_mode<0.5 ? 0.90 : u_mode<1.5 ? 0.80 : u_mode<2.5 ? 0.92 : 1.0);
     color = mix(color, color * (srcLift / max(0.10, cl)), clampMix);
     color = mix(vec3(cl), color, 0.92 + 0.02*variant);
     color = color * (0.955 + 0.02*variant) + vec3(0.018 - 0.004*variant);
     // Blend only after grading, so retained frames are not graded repeatedly.
     if (u_mode>3.5 && u_historyMix>0.5) {
-      color = mix(color,past(ghostPastUv),u_trailRetention * (0.22 + 0.10*variant + 0.18*smoothstep(0.52, 0.996, u_trailRetention)));
+      float retention = u_trailRetention * (0.22 + 0.10*variant + 0.18*smoothstep(0.52, 0.996, u_trailRetention));
+      vec3 spectralRetention = mix(vec3(0.96,1.00,1.04),vec3(0.88,0.99,1.13),variant);
+      float lightMemory = 0.94+0.12*smoothstep(0.18,0.82,l);
+      color = mix(color,past(ghostPastUv),sat3(retention*spectralRetention*lightMemory));
     }
     gl_FragColor = vec4(sat3(color),1.0);
   }

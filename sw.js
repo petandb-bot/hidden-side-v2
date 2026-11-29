@@ -1,6 +1,6 @@
-const VERSION = 'hidden-side-v2-0419';
+const VERSION = 'hidden-side-material-0420';
 const ASSETS = [
-  './', './index.html', './app.js?v=0419', './style.css?v=0419',
+  './', './index.html', './app.js?v=0420', './style.css?v=0420',
   './icon-180.png', './icon-192.png', './icon-512.png', './manifest.webmanifest'
 ];
 self.addEventListener('install', event => {
@@ -10,7 +10,7 @@ self.addEventListener('install', event => {
 });
 self.addEventListener('activate', event => {
   event.waitUntil(caches.keys().then(keys => Promise.all(keys
-    .filter(key => key.startsWith('hidden-side-') && key !== VERSION)
+    .filter(key => key.startsWith('hidden-side-material-') && key !== VERSION)
     .map(key => caches.delete(key)))).then(() => self.clients.claim()));
 });
 self.addEventListener('fetch', event => {

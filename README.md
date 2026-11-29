@@ -1,10 +1,19 @@
-# HIDDEN SIDE V2 · v0.4.19
+# HIDDEN SIDE V2 · v0.4.20 — Material Separation
 
 A local browser-based image/video processing instrument built with p5.js 1.11.13, WebGL1 / GLSL ES 1.00.
 
 ## Base and scope
 
-v0.4.19 extends recording to five minutes with memory-aware bitrate and file-size limits. The five visual engines, TRAIL/DRIFT, FOCUS, PNG export, resolution presets and layout are unchanged.
+Experimental branch. Stable v0.4.19 is preserved in main and archive/v0.4.19. Five engines, their existing palettes and variants, controls, five-minute recording, and output presets are retained.
+
+- UNDER: oriented layer shear and compression.
+- NEGATIVE: spatially varying chemical response and restrained displacement.
+- RELIEF: fine and broad gradients with the existing lighting model.
+- SEEP: contour-guided feedback and luminance-dependent stain/film affinity.
+- GHOST: subtle per-channel and luminance-dependent history retention.
+- Shared optical and retro processing is weighted per material.
+
+No additional framebuffer or render pass. RELIEF adds four source samples per fragment. This is a conservative material pass, not a full temporal simulation. Visual comparison and real-device recording tests are still required.
 
 ## UI refinements in v0.4.18
 
@@ -32,8 +41,9 @@ v0.4.19 extends recording to five minutes with memory-aware bitrate and file-siz
 
 ## Verification and limits
 
+- v0.4.20: JavaScript syntax and static shader checks; actual browser rendering, visual equivalence and performance remain unverified.
 - v0.4.19: JavaScript syntax and recording limit logic checked; five-minute real-device capture remains unverified.
 - Previous versions: JavaScript syntax was checked with Node.js.
 - A Chromium integration test **with a 2D substitute for the GPU processing renderer** passed photo import -> record -> STOP -> WebM creation -> file download. The saved WebM was decoded as VP8 with multiple frames. The video import -> record -> STOP -> export-dialog flow also passed.
 - Responsive layouts at 320×568, 375×667, 390×844, and 1280×800 were checked for horizontal overflow.
-- WebGL shader text is unchanged from v0.4.15. Actual GPU rendering, full-resolution recording, and iPhone Safari recording/share-sheet behavior still require real-device testing.
+- The v0.4.20 fragment shader differs from the stable release. Actual GPU rendering, full-resolution recording, and iPhone Safari recording/share-sheet behavior still require real-device testing.
