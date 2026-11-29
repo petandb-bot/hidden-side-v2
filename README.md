@@ -1,10 +1,10 @@
-# HIDDEN SIDE V2 · v0.4.18
+# HIDDEN SIDE V2 · v0.4.19
 
 A local browser-based image/video processing instrument built with p5.js 1.11.13, WebGL1 / GLSL ES 1.00.
 
 ## Base and scope
 
-v0.4.18 is a UI-only refinement of v0.4.17. The fragment shader, the five visual engines, TRAIL/DRIFT, FOCUS logic, PNG export, the 45-second MediaRecorder workflow, and the original format limits are unchanged.
+v0.4.19 extends recording to five minutes with memory-aware bitrate and file-size limits. The five visual engines, TRAIL/DRIFT, FOCUS, PNG export, resolution presets and layout are unchanged.
 
 ## UI refinements in v0.4.18
 
@@ -19,7 +19,7 @@ v0.4.18 is a UI-only refinement of v0.4.17. The fragment shader, the five visual
 - **OUTPUT STANDARD:** still up to 2048px; video up to 1280px long edge (~720p in 16:9).
 - **OUTPUT HIGH:** still up to 3072px; video up to 1920px long edge (~1080p in 16:9).
 - **OUTPUT MAX:** still up to 4096px; video up to 2560px long edge (~1440p in 16:9).
-- Recordings last at most **45 seconds**, without audio. The encoding format is browser-dependent (WebM/MP4). File dimensions never exceed those of the source.
+- Recordings last up to **5 minutes**, without audio, or until the source video ends. Target bitrate is capped at 5 Mbps on mobile and 12 Mbps on desktop; capture stops when received chunks reach approximately 256 MiB or 512 MiB respectively. The final chunk may exceed this threshold. Keep the app in the foreground. The encoding format is browser-dependent (WebM/MP4). File dimensions never exceed those of the source.
 - High-resolution video may cause frame drops on less capable devices. Try STANDARD if recording fails.
 
 ## Use
@@ -32,7 +32,8 @@ v0.4.18 is a UI-only refinement of v0.4.17. The fragment shader, the five visual
 
 ## Verification and limits
 
-- JavaScript syntax was checked with Node.js.
+- v0.4.19: JavaScript syntax and recording limit logic checked; five-minute real-device capture remains unverified.
+- Previous versions: JavaScript syntax was checked with Node.js.
 - A Chromium integration test **with a 2D substitute for the GPU processing renderer** passed photo import -> record -> STOP -> WebM creation -> file download. The saved WebM was decoded as VP8 with multiple frames. The video import -> record -> STOP -> export-dialog flow also passed.
 - Responsive layouts at 320×568, 375×667, 390×844, and 1280×800 were checked for horizontal overflow.
 - WebGL shader text is unchanged from v0.4.15. Actual GPU rendering, full-resolution recording, and iPhone Safari recording/share-sheet behavior still require real-device testing.
