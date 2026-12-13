@@ -1,10 +1,16 @@
-/* HIDDEN SIDE v0.4.26 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
+/* HIDDEN SIDE v0.4.27 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
 'use strict';
 
 const $ = (id) => document.getElementById(id);
 const dom = {};
 const isTouchDevice = /iPad|iPhone|iPod|Android/i.test(navigator.userAgent);
-const MAX_RECORD_SECONDS = 45;
+const MAX_RECORD_SECONDS = 300;
+const mobileRecording = isTouchDevice || (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const MAX_RECORD_BYTES = (mobileRecording ? 256 : 512) * 1024 * 1024;
+function recordBitrate(w, h, preset, mobile = mobileRecording) {
+  return Math.min(mobile ? 5000000 : 12000000,
+    Math.max(3500000, Math.min(preset.bitrate, Math.round(w * h * 5.0))));
+}
 const PERFORMANCE = {
   eco: { preview: 520, video: 720, fps: 24 },
   balanced: { preview: 720, video: 960, fps: 24 },
@@ -132,6 +138,7 @@ function draw() {
     }
   } catch (error) {
     if (state.type === 'video') state.frameDirty = true;
+    if (state.isRecording) stopRecording();
     if (!state.renderingError) {
       setStatus(`RENDER FAILED: ${error.message}`, true);
       console.error(error);
@@ -1014,23 +1021,36 @@ async function decodePhoto(file) {
   }
 }
 
-async function awaitVideoMetadata(video) {
-  await withTimeout(new Promise((resolve, reject) => {
-    if (video.readyState >= 1 && video.videoWidth > 0) { resolve(); return; }
-    const success = () => { cleanup(); resolve(); };
-    const failure = () => { cleanup(); reject(new Error('VIDEO DECODE FAILED')); };
-    const cleanup = () => {
-      video.removeEventListener('loadedmetadata', success);
-      video.removeEventListener('error', failure);
+function awaitVideoMetadata(video, start = () => {}, timeoutMs = 25000, isCurrent = () => true) {
+  // 診断ページと同様、イベント未発火でも readyState と寸法で読み込みを確認する。
+  return new Promise((resolve, reject) => {
+    const events = ['loadedmetadata', 'loadeddata', 'canplay', 'suspend', 'error'];
+    let timer, poll, settled = false;
+    const detail = () => 'R' + video.readyState + '/N' + video.networkState +
+      '/SW ' + (navigator.serviceWorker?.controller ? 'ON' : 'OFF');
+    const finish = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer); clearInterval(poll);
+      events.forEach(event => video.removeEventListener(event, check));
+      if (error) reject(error); else resolve();
     };
-    video.addEventListener('loadedmetadata', success);
-    video.addEventListener('error', failure);
-  }), 25000, 'VIDEO LOAD TIMEOUT');
-  if (!video.videoWidth || !video.videoHeight) throw new Error('INVALID VIDEO DIMENSIONS');
+    const check = event => {
+      if (!isCurrent()) return finish(new Error('IMPORT SUPERSEDED'));
+      if (video.error || event?.type === 'error') {
+        return finish(new Error('VIDEO DECODE FAILED · CODE ' + (video.error?.code || '?') + ' · ' + detail()));
+      }
+      if (video.readyState >= 1 && video.videoWidth > 0 && video.videoHeight > 0) finish();
+    };
+    events.forEach(event => video.addEventListener(event, check));
+    timer = setTimeout(() => finish(new Error('VIDEO LOAD TIMEOUT · ' + detail())), timeoutMs);
+    poll = setInterval(check, 200);
+    try { start(); check(); } catch (error) { finish(error); }
+  });
 }
 
 async function openFile(file) {
-  if (!file || state.isRecording || state.recordStarting || state.isExporting) return;
+  if (!file || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting) return;
   if (!gl || !sourceCtx || !program || state.renderingError) {
     setStatus('WEBGL INIT FAILED — RELOAD', true);
     return;
@@ -1082,13 +1102,15 @@ async function openFile(file) {
       const video = $('sourceVideo');
       state.element = video;
       state.objectUrl = URL.createObjectURL(file);
-      video.loop = true;
+      video.loop = false;
       video.muted = true;
       video.playsInline = true;
-      video.src = state.objectUrl;
-      video.load();
-      await awaitVideoMetadata(video);
+      await awaitVideoMetadata(video, () => {
+        video.src = state.objectUrl;
+        video.load();
+      }, 25000, () => ticket === state.importGeneration);
       if (ticket !== state.importGeneration) return;
+      video.loop = true;
       setSourceDimensions(video.videoWidth, video.videoHeight);
       state.imageReady = true;
       state.videoReady = true;
@@ -1116,11 +1138,13 @@ async function openFile(file) {
       $('playLabel').textContent = 'PAUSE';
       $('playIcon').textContent = 'Ⅱ';
       let started = true;
-      try { await video.play(); } catch {
+      try { await withTimeout(video.play(), 5000, 'VIDEO PLAYBACK TIMEOUT'); } catch {
+        if (ticket !== state.importGeneration) return;
         started = false;
         $('playLabel').textContent = 'PLAY';
         $('playIcon').textContent = '▶';
       }
+      if (ticket !== state.importGeneration) return;
       syncRecordControls(false);
       setStatus(started ? 'VIDEO READY' : 'VIDEO READY / PRESS PLAY');
     }
@@ -1280,7 +1304,7 @@ function syncRecordControls(busy = false) {
   $('actionbar').classList.toggle('has-video', state.type === 'video' && state.imageReady);
 }
 async function startRecording() {
-  if (!state.imageReady || state.isRecording || state.recordStarting || state.isExporting) return;
+  if (!state.imageReady || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting || document.hidden || state.renderingError) return;
   if (!canRecord()) {
     setStatus('RECORD UNSUPPORTED IN THIS BROWSER', true);
     return;
@@ -1306,6 +1330,7 @@ async function startRecording() {
         });
       }
     }
+    if (document.hidden || state.renderingError) throw new Error('RECORDING INTERRUPTED');
     const preset = outputPreset();
     const [recordW, recordH] = sizeForLimit(
       state.originalW, state.originalH, preset.video
@@ -1326,7 +1351,7 @@ async function startRecording() {
     stream = canvas.captureStream(PERFORMANCE[state.quality].fps);
     const mime = pickMimeType();
     const options = {
-      videoBitsPerSecond: Math.max(3500000, Math.min(preset.bitrate, Math.round(recordW * recordH * 5.0)))
+      videoBitsPerSecond: recordBitrate(recordW, recordH, preset)
     };
     if (mime) options.mimeType = mime;
     let recorder;
@@ -1342,13 +1367,24 @@ async function startRecording() {
     let stopHandled = false;
     let stopWatchdog = null;
     let recordError = null;
+    let bytesRecorded = 0;
+    let sizeLimited = false;
     recorder.ondataavailable = event => {
-      if (event.data && event.data.size > 0) chunks.push(event.data);
+      if (stopHandled || !event.data || event.data.size <= 0) return;
+      chunks.push(event.data);
+      bytesRecorded += event.data.size;
+      if (bytesRecorded >= MAX_RECORD_BYTES && state.recorder === recorder && state.isRecording) {
+        sizeLimited = true;
+        stopRecording();
+      }
     };
     const finishRecording = () => {
       if (stopHandled) return;
       stopHandled = true;
       if (stopWatchdog !== null) clearTimeout(stopWatchdog);
+      recorder.ondataavailable = null;
+      recorder.onerror = null;
+      recorder.onstop = null;
       stream.getTracks().forEach(track => track.stop());
       const elapsed = Math.min(MAX_RECORD_SECONDS,
         Math.max(0, (performance.now() - state.recordStartedAt) / 1000));
@@ -1358,6 +1394,7 @@ async function startRecording() {
       const mimeActual = recorder.mimeType || mime || 'video/webm';
       const extension = /mp4/i.test(mimeActual) ? 'mp4' : 'webm';
       const blob = chunks.length ? new Blob(chunks, { type: mimeActual }) : null;
+      chunks.length = 0;
       if (blob && blob.size > 0) {
         state.recordedBlob = blob;
         state.recordedName = `hidden_${safeBaseName(state.fileName)}_${Date.now()}.${extension}`;
@@ -1406,7 +1443,7 @@ async function startRecording() {
         const file = new File([state.recordedBlob], state.recordedName, { type: state.recordedBlob.type });
         $('shareVideo').disabled = !(navigator.share && navigator.canShare && navigator.canShare({ files: [file] }));
       } catch (_) { $('shareVideo').disabled = true; }
-      setStatus('VIDEO READY / SAVE FILE');
+      setStatus(recordError ? 'PARTIAL VIDEO / CHECK FILE' : sizeLimited ? 'SIZE LIMIT / VIDEO READY' : 'VIDEO READY / SAVE FILE');
     };
     recorder.onerror = event => {
       recordError = event.error?.message || 'ENCODER ERROR';
@@ -1418,9 +1455,9 @@ async function startRecording() {
     // The timeout releases the UI and preserves any chunks already received.
     state.finishRecording = finishRecording;
     state.armStopWatchdog = () => {
-      stopWatchdog = setTimeout(finishRecording, 5000);
+      stopWatchdog = setTimeout(() => { recordError = recordError || 'FINALIZATION TIMEOUT'; finishRecording(); }, 12000);
     };
-    recorder.start(300);
+    recorder.start(1000);
     state.recordStartedAt = performance.now();
     state.recordStarting = false;
     state.isRecording = true;
@@ -1431,15 +1468,19 @@ async function startRecording() {
     syncRecordControls(false);
     if (videoInput) {
       try {
-        await video.play();
+        await withTimeout(video.play(), 5000, 'VIDEO PLAYBACK TIMEOUT');
+        if (state.recorder !== recorder || !state.isRecording) return;
         $('playLabel').textContent = 'PAUSE';
         $('playIcon').textContent = 'Ⅱ';
       } catch (playError) {
-        stopRecording();
-        throw new Error(`VIDEO PLAYBACK FAILED: ${playError.message}`);
+        if (state.recorder === recorder && state.isRecording) {
+          recordError = playError.message;
+          stopRecording();
+        }
+        return;
       }
     }
-    setStatus(videoInput ? 'RECORDING VIDEO · 45S MAX' : 'RECORDING STILL · 45S MAX');
+    if (state.recorder === recorder && state.isRecording) setStatus(videoInput ? 'RECORDING VIDEO · 5 MIN MAX' : 'RECORDING STILL · 5 MIN MAX');
   } catch (error) {
     state.renderPurpose = 'preview';
     if (state.recorder && state.recorder.state !== 'inactive') {
@@ -1930,9 +1971,25 @@ function updateTouch(event) {
   state.pointerTime=now;
 }
 
-document.addEventListener('DOMContentLoaded',()=>{
-  bindEvents();
-  if ('serviceWorker' in navigator && location.protocol==='https:') {
-    navigator.serviceWorker.register('./sw.js', {updateViaCache:'none'}).catch(()=>{});
+// 一時的に本アプリの Service Worker を停止し、診断ページと同じ再生条件にする。
+// 同一オリジン内の別アプリの登録には触れない。
+async function retireAppServiceWorker() {
+  if (!('serviceWorker' in navigator) || location.protocol !== 'https:') return;
+  const sw = navigator.serviceWorker;
+  const expectedScope = new URL('./', location.href).href;
+  const expectedWorker = new URL('./sw.js', location.href).href;
+  const controlled = sw.controller?.scriptURL === expectedWorker;
+  const registration = await sw.getRegistration(expectedScope);
+  const removed = registration?.scope === expectedScope ? await registration.unregister() : false;
+  // アクティブな旧 Worker は再ナビゲーションまで現在のページを制御し続ける。
+  if (controlled && (removed || !registration)) {
+    location.reload();
+    return true;
   }
+  return false;
+}
+document.addEventListener('DOMContentLoaded',async()=>{
+  try { if (await retireAppServiceWorker()) return; }
+  catch (error) { console.warn('Service Worker retirement:', error); }
+  bindEvents();
 });
