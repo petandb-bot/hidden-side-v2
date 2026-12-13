@@ -1,10 +1,10 @@
-# HIDDEN SIDE V2 · v0.4.23
+# HIDDEN SIDE V2 · v0.4.24
 
 A local browser-based image/video processing instrument built with p5.js 1.11.13, WebGL1 / GLSL ES 1.00.
 
 ## Base and scope
 
-v0.4.23 preserves the native camera picker source and adds bounded MOV/MP4 retries for video import. v0.4.22 extends and makes video import timeouts cancellable. v0.4.21 improves five-minute recording, video import and export reliability without changing the five visual engines, TRAIL/DRIFT, FOCUS or PNG export.
+v0.4.24 restores the v0.4.19 metadata-first import sequence. The original file and native camera picker source are retained; codec re-labeling and memory-copy retries are removed. v0.4.22 extends and makes video import timeouts cancellable. v0.4.21 improves five-minute recording, video import and export reliability without changing the five visual engines, TRAIL/DRIFT, FOCUS or PNG export.
 
 ## UI refinements in v0.4.18
 
@@ -22,8 +22,8 @@ v0.4.23 preserves the native camera picker source and adds bounded MOV/MP4 retri
 - Recordings run for up to **5 minutes**, without audio. Video sources record once by default; enable **REC LOOP ON** in the preview to repeat a short source until STOP or the five-minute limit. Keep the app in the foreground.
 - Mobile capture is capped at 24 fps, a 1920px long edge and a 4 Mbps target bitrate (~150 MB at five minutes); desktop retains up to 30 fps, 2560px and 12 Mbps. Capture stops when received chunks reach approximately 256 MiB or 512 MiB respectively; the final chunk can exceed the threshold. Actual size, frame rate and encoder behavior vary.
 - H.264/MP4 is preferred when supported, with WebM fallback. Finalization waits for the encoder stop event (up to 45 seconds) and shows the stop reason; interrupted recordings are marked partial. The export dialog pauses rendering while saving. File dimensions never exceed those of the source.
-- Video imports wait up to 3 minutes, or 5 minutes for files of 200 MiB or more. The loading status shows elapsed time and whether the app is reading metadata or decoding the first frame. Use CANCEL LOAD to abort without losing the previous source. The recording seek timeout is 45 seconds.
-- Native camera capture retains the selected file input until its source is replaced. MOV/MP4 media rejection may retry using another MIME declaration without transcoding. As a last resort, mobile files up to 32 MiB can be read into a new File; larger videos are never copied into memory. Unsupported codecs or damaged files may still require recording in H.264 or importing from Photos.
+- Video imports wait up to 3 minutes, or 5 minutes for files of 200 MiB or more. The loading status shows elapsed time. Import completes when metadata is available; decoding starts during playback, not as a prerequisite for import. Use CANCEL LOAD to abort without losing the previous source. The recording seek timeout is 45 seconds.
+- Native camera capture retains the selected file input until its source is replaced. The original MOV/MP4 is read without copying or re-labeling. PLAY is available as soon as metadata is ready; recording and still export require a decoded frame.
 - High-resolution video may cause frame drops on less capable devices. Try STANDARD if recording fails.
 
 ## Use
@@ -36,6 +36,7 @@ v0.4.23 preserves the native camera picker source and adds bounded MOV/MP4 retri
 
 ## Verification and limits
 
+- v0.4.24: JavaScript syntax and simulated tests cover metadata-only import, original-file loading, playback ordering and readiness gating. iPhone physical-device verification remains outstanding.
 - v0.4.23: JavaScript syntax and simulated regression tests cover native camera input retention, sequential format fallback and cleanup. Native iPhone camera capture is not verified on physical hardware.
 - v0.4.22: JavaScript syntax and regression tests cover import timeout sizing, readiness polling, cancellation and explicit metadata/frame timeout messages. Real-device large-video import remains unverified.
 - v0.4.21: JavaScript syntax and seven Node.js state-machine regression tests passed (`node --test tests/recording.test.cjs`). Tests cover the elapsed-time cap, single-pass/loop behavior, encoder finalization ordering, partial results, bitrate/size/fps limits and video-frame readiness. They use a simulated MediaRecorder, not a real mobile encoder. Five-minute iPhone capture and Photos import remain unverified.

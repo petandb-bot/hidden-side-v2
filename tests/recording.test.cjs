@@ -107,7 +107,7 @@ test('unexpected encoder stop exposes partial result instead of claiming success
   assert.match(h.element('exportDetails').textContent, /ENCODER STOPPED/);
 });
 
-test('video import waits for a decoded frame, not only metadata', async () => {
+test('recording seek waits for a decoded frame, not only metadata', async () => {
   const h = harness();
   const video = new EventTarget();
   Object.assign(video, { readyState: 1, videoWidth: 640, videoHeight: 480, seeking: false });
@@ -165,7 +165,7 @@ test('video import allows three minutes, or five for files at least 200 MiB', ()
   assert.equal(h.run('videoImportTimeout(1024 * 1024 * 1024)'), 300000);
 });
 
-test('video import succeeds when readyState changes without a media event', async () => {
+test('recording seek succeeds when readyState changes without a media event', async () => {
   const h = harness();
   const video = new EventTarget();
   Object.assign(video, {readyState: 1, videoWidth: 1920, videoHeight: 1080, seeking: false});
@@ -181,7 +181,7 @@ test('video import cancel rejects immediately and cleans up listeners', async ()
   const video = new EventTarget();
   Object.assign(video, {readyState: 0, videoWidth: 0, videoHeight: 0, seeking: false});
   const controller = new AbortController();
-  const promise = h.run('awaitVideoFrame')(video, 180000, {signal: controller.signal});
+  const promise = h.run('awaitVideoMetadata')(video, 180000, {signal: controller.signal});
   controller.abort();
   await assert.rejects(promise, {name: 'AbortError', message: 'IMPORT CANCELLED'});
 });
@@ -202,55 +202,80 @@ test('unsupported video codecs fail immediately instead of waiting for a timeout
   await assert.rejects(h.run('awaitVideoFrame')(video, 300000), /VIDEO FORMAT REJECTED/);
 });
 
-test('camera MOV MIME gets an MP4-tagged fallback without copying a large file', () => {
-  const h = harness();
-  const candidates = h.run('videoMimeCandidates');
-  assert.deepEqual(Array.from(candidates(new File(['sample'], 'capture.MOV', {type:'video/quicktime'}))), ['video/quicktime', 'video/mp4']);
-  assert.deepEqual(Array.from(candidates(new File(['sample'], 'capture.MOV'))), ['video/quicktime', 'video/mp4', '']);
-  assert.deepEqual(Array.from(candidates(new File(['sample'], 'clip.webm', {type:'video/webm'}))), ['video/webm']);
-});
-
-test('QuickTime format rejection retries with a new URL and does not double-load', async () => {
-  const h = harness();
+function mockVideoImport(h, failSecond = false) {
   const urls = new Map(), revoked = [], videos = [];
-  let next = 0;
+  let calls = 0;
   h.context.URL = {
-    createObjectURL(blob) { const url = 'blob:test-' + ++next; urls.set(url, blob); return url; },
+    createObjectURL(file) { const url = 'blob:test-' + ++calls; urls.set(url, file); return url; },
     revokeObjectURL(url) { revoked.push(url); urls.delete(url); }
   };
   class Video extends EventTarget {
-    constructor(){ super(); this.readyState = 0; this.style = {}; this.loadCalls = 0; }
+    constructor(){ super(); this.readyState = 0; this.style = {}; this.loadCalls = 0; this.playCalls = 0; }
     setAttribute() {}
-    removeAttribute() {}
+    removeAttribute() { this._src = ''; }
     remove() { this.removed = true; }
-    load() { this.loadCalls++; }
     pause() {}
-    play() { return Promise.resolve(); }
-    set src(url) {
+    play() {
+      this.playCalls++;
+      assert.equal(this.id, 'sourceVideo', 'only committed source may start playback');
+      this.readyState = 2;
+      return Promise.resolve();
+    }
+    set src(url) { this._src = url; }
+    load() {
+      this.loadCalls++;
+      if (!this._src) return;
       queueMicrotask(() => {
-        if (urls.get(url).type === 'video/quicktime') {
-          this.error = {code:4, message:'format failed'};
+        if (this === videos[1] && failSecond) {
+          this.error = {code:4};
           this.dispatchEvent(new Event('error'));
-        } else {
-          this.readyState = 2;
-          this.videoWidth = 1920; this.videoHeight = 1080;
-          this.dispatchEvent(new Event('loadedmetadata'));
+          return;
         }
+        // The browser provides metadata but will not decode a frame before playback.
+        this.readyState = 1;
+        this.videoWidth = 1920; this.videoHeight = 1080;
+        this.dispatchEvent(new Event('loadedmetadata'));
       });
     }
   }
   h.context.document.createElement = () => { const video = new Video(); videos.push(video); return video; };
   h.context.document.body.appendChild = () => {};
+  return { urls, revoked, videos };
+}
+
+test('the original MOV is prepared at metadata-only readiness, without pre-playing or copying', async () => {
+  const h = harness();
+  const { urls, revoked, videos } = mockVideoImport(h);
   const file = new File(['movie-body'], 'capture.MOV', {type:'video/quicktime'});
   const result = await h.run('prepareVideoSource')(file, {timeoutMs:1000});
   assert.equal(videos.length, 2);
+  assert.equal(videos[0].preload, 'metadata');
   assert.equal(videos[0].removed, true);
-  assert.equal(videos[0].loadCalls, 1); // disposal only
-  assert.equal(videos[1].loadCalls, 0);
-  assert.equal(result.video, videos[1]);
-  assert.equal(urls.get(result.objectUrl).type, 'video/mp4');
-  assert.equal(await urls.get(result.objectUrl).text(), 'movie-body');
-  assert.deepEqual(revoked, ['blob:test-1']);
+  assert.equal(videos[1].preload, 'auto');
+  assert.equal(result.video.readyState, 1);
+  assert.equal(result.video.playCalls, 0);
+  assert.equal(urls.get(result.objectUrl), file);
+  assert.deepEqual(revoked, []);
+});
+
+test('metadata-only import failure on the playback element releases both probes and URL', async () => {
+  const h = harness();
+  const { urls, revoked, videos } = mockVideoImport(h, true);
+  await assert.rejects(h.run('prepareVideoSource')(new File(['video'], 'capture.MOV'), {timeoutMs:1000}), /VIDEO FORMAT REJECTED/);
+  assert.ok(videos.every(video => video.removed));
+  assert.equal(urls.size, 0);
+  assert.equal(revoked.length, 1);
+});
+
+test('metadata readiness enables PLAY, not record or save until the decoded frame is ready', () => {
+  const h = harness();
+  h.run(`state.type='video'; state.videoReady=true; state.element={readyState:1}; syncRecordControls(false)`);
+  assert.equal(h.element('playButton').disabled, false);
+  assert.equal(h.element('recordButton').disabled, true);
+  assert.equal(h.element('saveButton').disabled, true);
+  h.run(`state.element.readyState=2; syncRecordControls(false)`);
+  assert.equal(h.element('recordButton').disabled, false);
+  assert.equal(h.element('saveButton').disabled, false);
 });
 
 test('camera file input remains intact during and after a successful import', async () => {
@@ -286,17 +311,29 @@ test('opening another picker preserves the input holding the current camera file
   assert.equal(h.run('state.sourceInput'), input);
 });
 
-test('cancel interrupts the bounded camera snapshot read', async () => {
+test('metadata-only readiness succeeds even when no decoded frame is delivered', async () => {
   const h = harness();
-  let reader;
-  h.context.FileReader = class {
-    constructor() { reader = this; this.readyState = 0; }
-    readAsArrayBuffer() { this.readyState = 1; }
-    abort() { this.readyState = 2; this.aborted = true; }
-  };
-  const ctrl = new AbortController();
-  const pending = h.run('readCameraSnapshot')(new File(['capture'], 'capture.MOV'), 10000, ctrl.signal);
-  ctrl.abort();
-  await assert.rejects(pending, {name:'AbortError'});
-  assert.equal(reader.aborted, true);
+  const video = new EventTarget();
+  Object.assign(video, {readyState:0, videoWidth:0, videoHeight:0});
+  const pending = h.run('awaitVideoMetadata')(video, 1000);
+  Object.assign(video, {readyState:1, videoWidth:1920, videoHeight:1080});
+  video.dispatchEvent(new Event('loadedmetadata'));
+  await pending;
+  assert.equal(video.readyState, 1);
+});
+
+test('actual import commits the source before calling play', async () => {
+  const h = harness();
+  const { videos } = mockVideoImport(h);
+  h.run('program={}; clearPreviousSource=()=>{state.imageReady=false; state.frameTime=-1;}');
+  h.element('sourceVideo').replaceWith = () => {};
+  h.element('stage').classList.contains = () => false;
+  h.context.AbortController = AbortController;
+  const file = new File(['video'], 'capture.MOV', {type:'video/quicktime'});
+  await h.run('openFile')(file);
+  assert.equal(h.run('state.type'), 'video');
+  assert.equal(h.run('state.element'), videos[1]);
+  assert.equal(h.run('state.importing'), false);
+  assert.equal(videos[1].playCalls, 1);
+  assert.equal(videos[1].readyState, 2);
 });
