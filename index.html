@@ -11,13 +11,13 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./icon-192.png" type="image/png">
   <link rel="apple-touch-icon" sizes="180x180" href="./icon-180.png">
-  <link rel="stylesheet" href="./style.css?v=0421">
+  <link rel="stylesheet" href="./style.css?v=0423">
   <title>HIDDEN SIDE — image excavator</title>
 </head>
 <body>
   <main id="app">
     <header class="topbar">
-      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><div class="brand-copy"><strong>HIDDEN SIDE</strong><small>V2 / 0.4.21</small></div></div>
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><div class="brand-copy"><strong>HIDDEN SIDE</strong><small>V2 / 0.4.23</small></div></div>
       <div class="top-meta"><span id="sourceTag">NO SIGNAL</span><span id="dimensionsTag">—</span></div>
     </header>
 
@@ -100,7 +100,7 @@
     </section>
 
     <footer class="actionbar" id="actionbar">
-      <button type="button" id="importButton" class="action"><span class="action-icon">+</span><span>OPEN FILE</span></button>
+      <button type="button" id="importButton" class="action"><span id="importIcon" class="action-icon">+</span><span id="importLabel">OPEN FILE</span></button>
       <button type="button" id="playButton" class="action" disabled><span class="action-icon" id="playIcon">▶</span><span id="playLabel">PLAY</span></button>
       <button type="button" id="saveButton" class="action action-primary" disabled><span class="action-icon">↓</span><span>SAVE IMAGE</span></button>
       <button type="button" id="recordButton" class="action action-record" disabled><span class="record-dot"></span><span id="recordLabel">RECORD</span></button>
@@ -131,6 +131,6 @@
   </div>
   <video id="sourceVideo" muted playsinline webkit-playsinline preload="auto" style="display:none"></video>
   <script src="https://cdn.jsdelivr.net/npm/p5@1.11.13/lib/p5.min.js"></script>
-  <script src="./app.js?v=0421"></script>
+  <script src="./app.js?v=0423"></script>
 </body>
 </html>
