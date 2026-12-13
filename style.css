@@ -355,13 +355,3 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 1px s
   .render-config label { font-size: 8px; }
   .render-config select { font-size: 9px; }
 }
-
-/* Video-only: preserve the source-once default while allowing five-minute loops. */
-.stage-bottomline { gap: 8px; }
-.stage-bottomline #assetName { flex: 1; min-width: 0; }
-.record-loop { pointer-events: auto; flex: none; min-height: 28px; padding: 3px 6px;
-  background: #141217d9; border: 1px solid #5c5661; border-radius: 3px;
-  color: #c1bac6; font: inherit; letter-spacing: .05em; }
-.record-loop[hidden] { display: none; }
-.record-loop[aria-pressed="true"] { color: #e3d6fa; border-color: #a08abc; }
-.record-loop:disabled { opacity: .55; pointer-events: none; }
