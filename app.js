@@ -1,4 +1,4 @@
-/* HIDDEN SIDE v0.4.22 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
+/* HIDDEN SIDE v0.4.23 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -30,7 +30,7 @@ const PREVIEW_HISTORY_EDGE = 448;
 
 
 const state = {
-  type: 'none', element: null, fileName: '', objectUrl: null,
+  type: 'none', element: null, fileName: '', objectUrl: null, sourceInput: null,
   mode: 0, seed: 11.726, depth: 0.50, erosion: 0.36, drift: 0.22,
   modeVariants: [0,0,0,0,0], macro: 0, trail: 0.55, accidentEnabled: true,
   accidentLevels: [0.42, 0.48, 0.55, 0.36],
@@ -921,6 +921,12 @@ function clearPreviousSource() {
   state.videoFrameCallbacks = false;
   state.lastVideoFrameCallback = 0;
   if (state.objectUrl) {URL.revokeObjectURL(state.objectUrl); state.objectUrl=null;}
+  // iOS のカメラから返る一時ファイルを使用している間は選択元を保持する。
+  if (state.sourceInput) {
+    if (state.sourceInput.id === 'fileInput') state.sourceInput.value = '';
+    else state.sourceInput.remove();
+    state.sourceInput = null;
+  }
   if (typeof ImageBitmap !== 'undefined' && state.element instanceof ImageBitmap) state.element.close();
   state.sourceGeneration++;
   if ($('stage').classList.contains('is-focus')) togglePreviewFocus(false);
@@ -1060,7 +1066,13 @@ function awaitVideoFrame(video, timeoutMs = 180000, { signal, onProgress } = {})
     const fail = () => {
       cleanup();
       const code = video.error?.code;
-      reject(new Error(code === 4 || code === 3 ? 'VIDEO CODEC UNSUPPORTED — TRY H.264 MP4' : 'VIDEO LOAD FAILED'));
+      const message = code === 4 ? 'VIDEO FORMAT REJECTED (4) — TRY H.264 MP4' :
+        code === 3 ? 'VIDEO DECODE FAILED (3) — TRY H.264 MP4' :
+        code === 2 ? 'VIDEO FILE READ FAILED (2)' : 'VIDEO LOAD FAILED';
+      const error = new Error(message);
+      error.mediaCode = code;
+      error.mediaDetail = video.error?.message || '';
+      reject(error);
     };
     const cancel = () => { cleanup(); reject(importAbortError()); };
     const check = () => {
@@ -1096,7 +1108,131 @@ function awaitVideoFrame(video, timeoutMs = 180000, { signal, onProgress } = {})
   });
 }
 
-async function openFile(file) {
+// ファイル本体の再エンコードは行わない。MOV/MP4 の MIME 宣言が
+// WebKit と合わない場合だけ、同一データの Blob view で再試行する。
+function videoMimeCandidates(file) {
+  const actual = (file.type || '').toLowerCase().split(';')[0];
+  const name = file.name || '';
+  const mov = /\.mov$/i.test(name) || actual === 'video/quicktime' || actual === 'video/x-quicktime';
+  const mp4 = /\.(mp4|m4v)$/i.test(name) || actual === 'video/mp4' || actual === 'video/x-m4v';
+  const webm = /\.webm$/i.test(name) || actual === 'video/webm';
+  const generic = !actual.startsWith('video/');
+  const primary = generic ? (mov ? 'video/quicktime' : mp4 ? 'video/mp4' : webm ? 'video/webm' : actual) : actual;
+  const alternates = mov ? ['video/mp4', 'video/quicktime'] : mp4 ? ['video/mp4'] : webm ? ['video/webm'] : [];
+  return [...new Set([primary, ...alternates, actual])];
+}
+
+function releaseVideoProbe(video, objectUrl) {
+  video.pause();
+  video.removeAttribute('src');
+  // load() は破棄時にのみ使用。src を代入した直後に呼ぶと非同期ロードを中断し得る。
+  try { video.load(); } catch (_) {}
+  video.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
+function readCameraSnapshot(file, timeoutMs, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(importAbortError()); return; }
+    const reader = new FileReader();
+    let timer, settled = false;
+    const finish = (error, value, abort = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+      reader.onload = reader.onerror = reader.onabort = null;
+      if (abort && reader.readyState === 1) reader.abort();
+      if (error) reject(error); else resolve(value);
+    };
+    const cancel = () => finish(importAbortError(), null, true);
+    reader.onload = () => finish(null, reader.result);
+    reader.onerror = () => finish(reader.error || new Error('CAMERA FILE READ FAILED'));
+    reader.onabort = cancel;
+    signal?.addEventListener('abort', cancel, {once:true});
+    timer = setTimeout(() => finish(new Error('CAMERA FILE READ TIMEOUT'), null, true), timeoutMs);
+    try { reader.readAsArrayBuffer(file); } catch (error) { finish(error); }
+  });
+}
+
+async function prepareVideoSource(file, { signal, onProgress, timeoutMs = videoImportTimeout(file.size), allowSnapshot = true }) {
+  const start = performance.now();
+  let lastError;
+  const candidates = videoMimeCandidates(file);
+  for (let index = 0; index < candidates.length; index++) {
+    if (signal?.aborted) throw importAbortError();
+    const remaining = Math.floor(timeoutMs - (performance.now() - start));
+    if (remaining <= 0) throw lastError || new Error('VIDEO LOAD TIMEOUT');
+    const mime = candidates[index];
+    const source = mime === file.type ? file : file.slice(0, file.size, mime);
+    const objectUrl = URL.createObjectURL(source);
+    const video = document.createElement('video');
+    video.preload = 'auto';
+    video.muted = true;
+    video.defaultMuted = true;
+    video.playsInline = true;
+    video.setAttribute('webkit-playsinline', '');
+    video.setAttribute('aria-hidden', 'true');
+    Object.assign(video.style, {position:'fixed', left:'0', top:'0', width:'2px', height:'2px',
+      opacity:'0.01', pointerEvents:'none', zIndex:'-1'});
+    document.body.appendChild(video);
+    let primeTimer;
+    let primed = false;
+    const prime = () => {
+      if (primed || signal?.aborted || video.error) return;
+      primed = true;
+      try { video.play()?.catch(() => {}); } catch (_) { /* Preload may still complete. */ }
+    };
+    try {
+      // メタデータの準備後に再生を促す。src 直後の二重 load/play は避ける。
+      video.addEventListener('loadedmetadata', prime, {once:true});
+      video.src = objectUrl;
+      primeTimer = setTimeout(prime, 1000);
+      await awaitVideoFrame(video, remaining, {
+        signal,
+        onProgress: message => onProgress?.(index ? `RETRY ${index + 1}/${candidates.length} · ${message}` : message)
+      });
+      video.pause();
+      return { video, objectUrl };
+    } catch (error) {
+      lastError = error;
+      releaseVideoProbe(video, objectUrl);
+      if (error.name === 'AbortError' || signal?.aborted) throw importAbortError();
+      // 型による拒否やデコードエラーは、残り時間内に別 MIME で試す。
+      // 不正ファイルを別形式へ変換できるという意味ではない。
+      if (![1, 2, 3, 4].includes(error.mediaCode)) throw error;
+      if (index === candidates.length - 1) break;
+      console.info('Video source retry:', {mime, code:error.mediaCode, detail:error.mediaDetail});
+    } finally {
+      clearTimeout(primeTimer);
+      video.removeEventListener('loadedmetadata', prime);
+    }
+  }
+  // 小さな一時ファイルだけは、ファイル参照が読み取れない WebKit のケースを
+  // 想定してメモリ内 Blob を試す。大容量動画は複製せず、端末の負荷を増やさない。
+  const remaining = Math.floor(timeoutMs - (performance.now() - start));
+  if (allowSnapshot && mobileRecording && file.size <= 32 * 1024 * 1024 &&
+      remaining > 1000 && lastError && !signal?.aborted) {
+    onProgress?.('RETRY · READING CAMERA FILE');
+    let bytes;
+    try {
+      bytes = await readCameraSnapshot(file, Math.min(10000, remaining), signal);
+    } catch (error) {
+      if (signal?.aborted) throw importAbortError();
+      console.info('Camera file could not be read:', error.message);
+      throw new Error('CAMERA FILE UNREADABLE — SAVE TO PHOTOS AND REIMPORT');
+    }
+    if (signal?.aborted) throw importAbortError();
+    const left = Math.floor(timeoutMs - (performance.now() - start));
+    if (left > 0) {
+      const copy = new File([bytes], file.name || 'capture.mov', {type: file.type || candidates[0] || 'video/quicktime'});
+      return prepareVideoSource(copy, {signal, onProgress, timeoutMs:left, allowSnapshot:false});
+    }
+  }
+  throw lastError || new Error('VIDEO LOAD FAILED');
+}
+
+async function openFile(file, sourceInput = null) {
   if (!file || state.importing || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting) return;
   if (!gl || !sourceCtx || !program || state.renderingError) {
     setStatus('WEBGL INIT FAILED — RELOAD', true);
@@ -1133,6 +1269,7 @@ async function openFile(file) {
       state.objectUrl = prepared.objectUrl;
       setSourceDimensions(prepared.width, prepared.height);
       state.imageReady = true;
+      state.sourceInput = sourceInput;
       state.frameDirty = true;
       $('timecode').textContent = '';
       $('sourceTag').textContent = 'PHOTO';
@@ -1146,39 +1283,10 @@ async function openFile(file) {
       syncRecordControls(false);
       setStatus(canRecord() ? 'IMAGE READY' : 'IMAGE READY / RECORD UNSUPPORTED');
     } else {
-      const probeUrl = URL.createObjectURL(file);
-      const video = document.createElement('video');
-      video.preload = 'auto';
-      video.muted = true;
-      video.defaultMuted = true;
-      video.playsInline = true;
-      video.setAttribute('webkit-playsinline', '');
-      // WebKit can defer video decoding when display:none is used.
-      // Keep a tiny muted element attached without making it a visible preview.
-      video.setAttribute('aria-hidden', 'true');
-      Object.assign(video.style, { position: 'fixed', left: '0', top: '0', width: '2px',
-        height: '2px', opacity: '0.01', pointerEvents: 'none', zIndex: '-1' });
-      document.body.appendChild(video);
-      // 成功するまで現在の素材を保持し、成功したデコーダーをそのまま再利用する。
-      // 大きな MOV/MP4 を2回読み込む処理をなくす。
-      try {
-        video.src = probeUrl;
-        video.load();
-        // Some mobile browsers defer loading frame data until playback is
-        // requested. Muted playback is best-effort; decoding still has a timeout.
-        try { video.play()?.catch(() => {}); } catch (_) { /* Preload can still complete. */ }
-        await awaitVideoFrame(video, videoImportTimeout(file.size), {
-          signal: state.videoImportAbort.signal,
-          onProgress: message => setStatus(message, false, true)
-        });
-        video.pause();
-      } catch (error) {
-        video.removeAttribute('src');
-        video.load();
-        video.remove();
-        URL.revokeObjectURL(probeUrl);
-        throw error;
-      }
+      const { video, objectUrl: probeUrl } = await prepareVideoSource(file, {
+        signal: state.videoImportAbort.signal,
+        onProgress: message => setStatus(message, false, true)
+      });
       state.videoImportAbort = null;
       syncRecordControls(false);
       clearPreviousSource();
@@ -1189,6 +1297,7 @@ async function openFile(file) {
       state.fileName = name;
       state.element = video;
       state.objectUrl = probeUrl;
+      state.sourceInput = sourceInput;
       video.loop = true;
       setSourceDimensions(video.videoWidth, video.videoHeight);
       state.imageReady = true;
@@ -1252,6 +1361,7 @@ async function openFile(file) {
   } finally {
     state.videoImportAbort = null;
     state.importing = false;
+    if (sourceInput && state.sourceInput !== sourceInput) sourceInput.value = '';
     syncRecordControls(false);
   }
 }
@@ -1924,6 +2034,30 @@ function reseedStructure() {
   setStatus('RESEED / ' + STRUCTURE_NAMES[nextFamily]);
 }
 
+function nextFilePicker(input) {
+  if (input === state.sourceInput) {
+    // 新規選択用の input を作り、現在使用中の一時ファイルを解放しない。
+    const next = input.cloneNode(false);
+    next.value = '';
+    input.removeAttribute('id');
+    next.id = 'fileInput';
+    input.after(next);
+    next.addEventListener('change', onFileSelected);
+    return next;
+  }
+  input.value = '';
+  return input;
+}
+
+async function onFileSelected(event) {
+  const input = event.currentTarget;
+  const file = input.files?.[0];
+  // Camera capture may be backed by a temporary file owned by this input.
+  // Keep the input unchanged until the source is replaced.
+  if (file) await openFile(file, input);
+  if (state.sourceInput !== input) input.value = '';
+}
+
 function bindEvents() {
   loadAccidentPreferences();
   ['depth','erosion','drift'].forEach(id=>{
@@ -1992,15 +2126,13 @@ function bindEvents() {
   $('outputQuality').addEventListener('change',e=>changeOutputQuality(e.target.value));
   const openOrCancel = () => {
     if (state.videoImportAbort) { state.videoImportAbort.abort(); return; }
-    if (!state.importing && !state.isRecording && !state.recordStarting && !state.recordStopping && !state.isExporting) $('fileInput').click();
+    if (state.importing || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting) return;
+    const input = nextFilePicker($('fileInput'));
+    input.click();
   };
   $('importButton').addEventListener('click', openOrCancel);
   $('emptyImport').addEventListener('click', openOrCancel);
-  $('fileInput').addEventListener('change',async event=>{
-    const f=event.target.files?.[0];
-    event.target.value='';
-    if(f)await openFile(f);
-  });
+  $('fileInput').addEventListener('change', onFileSelected);
   $('playButton').addEventListener('click',togglePlay);
   $('saveButton').addEventListener('click',saveStill);
   $('recordButton').addEventListener('click',()=>state.isRecording?stopRecording():startRecording());
