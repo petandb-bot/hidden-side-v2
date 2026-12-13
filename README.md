@@ -1,8 +1,10 @@
-# HIDDEN SIDE V2 · v0.4.26
+# HIDDEN SIDE V2 · v0.4.27
 
 A local browser-based image/video processing instrument built with p5.js 1.11.13, WebGL1 / GLSL ES 1.00.
 
 ## Base and scope
+
+v0.4.27 temporarily retires the app service worker to match the native video decoder diagnostic conditions. Video metadata readiness is checked using events and polling; the original 5-minute recording limit and memory-aware output limits from v0.4.19 are restored. Offline caching is temporarily disabled.
 
 v0.4.26 restores the direct, single-video-element import path from v0.4.7 (commit `ed45ee3`), removing the detached metadata probe introduced in v0.4.8. The v0.4.18 effects, interface, photo import and 45-second recording limit are retained. The file picker selection is held until import completes. Later revisions remain in Git history.
 
@@ -21,7 +23,7 @@ v0.4.18 is a UI-only refinement of v0.4.17. The fragment shader, the five visual
 - **OUTPUT STANDARD:** still up to 2048px; video up to 1280px long edge (~720p in 16:9).
 - **OUTPUT HIGH:** still up to 3072px; video up to 1920px long edge (~1080p in 16:9).
 - **OUTPUT MAX:** still up to 4096px; video up to 2560px long edge (~1440p in 16:9).
-- Recordings last at most **45 seconds**, without audio. The encoding format is browser-dependent (WebM/MP4). File dimensions never exceed those of the source.
+- Recordings last at most **5 minutes** (or earlier at source end / memory limit), without audio. The encoding format is browser-dependent (WebM/MP4). File dimensions never exceed those of the source.
 - High-resolution video may cause frame drops on less capable devices. Try STANDARD if recording fails.
 
 ## Use
