@@ -1,11 +1,11 @@
-const VERSION = 'hidden-side-v2-0424';
+const VERSION = 'hidden-side-v2-0425';
 const ASSETS = [
-  './', './index.html', './app.js?v=0424', './style.css?v=0424',
+  './', './index.html', './app.js?v=0425', './style.css?v=0425',
   './icon-180.png', './icon-192.png', './icon-512.png', './manifest.webmanifest'
 ];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(VERSION)
-    .then(cache => cache.addAll(ASSETS.map(url => new Request(url, { cache: 'reload' }))))
+    .then(cache => cache.addAll(ASSETS))
     .then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', event => {
@@ -19,7 +19,7 @@ self.addEventListener('fetch', event => {
   const url = new URL(req.url);
   const networkFirst = req.mode === 'navigate' || /\.(js|css)$/i.test(url.pathname);
   if (networkFirst) {
-    event.respondWith(fetch(req, { cache: 'no-cache' }).then(response => {
+    event.respondWith(fetch(req).then(response => {
       if (response.ok) {
         const copy = response.clone();
         caches.open(VERSION).then(cache => cache.put(req, copy)).catch(() => {});
