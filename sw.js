@@ -1,6 +1,6 @@
-const VERSION = 'hidden-side-v2-0419';
+const VERSION = 'hidden-side-v2-0421';
 const ASSETS = [
-  './', './index.html', './app.js?v=0419', './style.css?v=0419',
+  './', './index.html', './app.js?v=0421', './style.css?v=0421',
   './icon-180.png', './icon-192.png', './icon-512.png', './manifest.webmanifest'
 ];
 self.addEventListener('install', event => {

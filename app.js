@@ -1,4 +1,4 @@
-/* HIDDEN SIDE v0.4.19 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
+/* HIDDEN SIDE v0.4.21 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -7,9 +7,13 @@ const isTouchDevice = /iPad|iPhone|iPod|Android/i.test(navigator.userAgent);
 const MAX_RECORD_SECONDS = 300;
 const mobileRecording = isTouchDevice || (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 const MAX_RECORD_BYTES = (mobileRecording ? 256 : 512) * 1024 * 1024;
-function recordBitrate(w, h, preset, mobile = mobileRecording) {
-  return Math.min(mobile ? 5000000 : 12000000,
-    Math.max(3500000, Math.min(preset.bitrate, Math.round(w * h * 5.0))));
+// 5分の連続録画を前提とし、エンコーダーと保存処理に容量の余裕を残す。
+function recordSettings(w, h, preset, quality, mobile = mobileRecording) {
+  const [width, height] = sizeForLimit(w, h, mobile ? Math.min(preset.video, 1920) : preset.video);
+  const fps = mobile ? Math.min(PERFORMANCE[quality].fps, 24) : PERFORMANCE[quality].fps;
+  const bitrate = Math.min(preset.bitrate, mobile ? 4000000 : 12000000,
+    Math.max(mobile ? 1200000 : 2500000, Math.round(width * height * (mobile ? 2.8 : 5))));
+  return { width, height, fps, bitrate };
 }
 const PERFORMANCE = {
   eco: { preview: 520, video: 720, fps: 24 },
@@ -39,7 +43,8 @@ const state = {
   quality: 'balanced', outputQuality: 'high', renderPurpose: 'preview', isExporting: false,
   frameDirty: false, frameTime: -1, imageReady: false,
   videoReady: false, isRecording: false, recordStarting: false, recordStopping: false, recorder: null, stream: null,
-  recordStartedAt: 0, recordDuration: 0, recordedBlob: null, recordedName: '',
+  recordStartedAt: 0, recordStoppedAt: 0, recordDuration: 0, recordedBlob: null, recordedName: '',
+  importing: false, videoFrameCallbacks: false, lastVideoFrameCallback: 0, stopReason: '', loopRecording: false,
   pointer: [0.5, 0.5], touchForce: 0, touchTarget: 0,
   kinetic: 0, kineticTarget: 0, pointerTime: 0, pointerIsDown: false,
   activeURL: null, firstDraw: true, renderingError: false,
@@ -69,17 +74,20 @@ function setup() {
   canvas.addEventListener('webglcontextlost', event => {
     event.preventDefault();
     state.renderingError = true;
-    if (state.isRecording) stopRecording();
+    if (state.isRecording) stopRecording('GPU CONTEXT LOST');
     setStatus('GPU CONTEXT LOST', true);
   });
   canvas.addEventListener('webglcontextrestored', () => {
     try {
       initGL();
+      feedbackTextures = [];
+      feedbackFramebuffer = null;
       if (state.imageReady) {
-        allocateSourceTexture(state.sourceW, state.sourceH);
+        setSourceDimensions(state.originalW, state.originalH);
         state.frameDirty = true;
+      } else {
+        initFeedback();
       }
-      initFeedback();
       state.renderingError = false;
       setStatus('GPU RESTORED');
     } catch (error) { setStatus(`GPU RESTORE FAILED: ${error.message}`, true); }
@@ -88,7 +96,7 @@ function setup() {
 
 function draw() {
   // A PNG export renders at a temporary resolution; the preview loop must not overwrite it.
-  if (!gl || state.renderingError || state.isExporting) return;
+  if (!gl || state.renderingError || state.importing || state.isExporting || state.recordStopping || !$('exportPanel').hidden) return;
   if (document.hidden) return;
   if (state.type === 'none' || !state.imageReady) {
     gl.viewport(0, 0, canvas.width, canvas.height);
@@ -107,17 +115,14 @@ function draw() {
   try {
     if (state.type === 'video' && state.element && state.element.readyState >= 2) {
       const current = state.element.currentTime;
-      if (state.frameDirty || (current !== state.frameTime && !state.element.seeking)) {
+      if (!state.element.seeking && (state.frameDirty || ((!state.videoFrameCallbacks || now - state.lastVideoFrameCallback > 250) && current !== state.frameTime))) {
         sourceCtx.drawImage(state.element, 0, 0, state.sourceW, state.sourceH);
         uploadSource();
         state.frameDirty = false;
         state.frameTime = current;
       }
       $('timecode').textContent = secondsToClock(current);
-      if (state.isRecording && (current >= MAX_RECORD_SECONDS ||
-          (Number.isFinite(state.element.duration) && current >= state.element.duration - 0.025))) {
-        stopRecording();
-      }
+      if (state.isRecording && state.element.ended) stopRecording('SOURCE END');
     } else if (state.type === 'photo' && state.frameDirty) {
       sourceCtx.drawImage(state.element, 0, 0, state.sourceW, state.sourceH);
       uploadSource();
@@ -134,11 +139,11 @@ function draw() {
       }
     }
     if (state.isRecording && (now - state.recordStartedAt) >= MAX_RECORD_SECONDS * 1000) {
-      stopRecording();
+      stopRecording('5 MIN LIMIT');
     }
   } catch (error) {
     if (state.type === 'video') state.frameDirty = true;
-    if (state.isRecording) stopRecording();
+    if (state.isRecording) stopRecording('RENDER ERROR');
     if (!state.renderingError) {
       setStatus(`RENDER FAILED: ${error.message}`, true);
       console.error(error);
@@ -748,7 +753,7 @@ function exportSize() {
 function historyEdgeForCurrentRender() {
   if (state.renderPurpose === 'preview') return PREVIEW_HISTORY_EDGE;
   const preset = outputPreset();
-  return preset.history;
+  return state.renderPurpose === 'record' && mobileRecording ? Math.min(preset.history, 768) : preset.history;
 }
 function resetFeedback() {
   state.historyReady = false;
@@ -847,8 +852,13 @@ function setRenderSize(w,h,clearHistory=false) {
   if (canvas.width!==w || canvas.height!==h) {
     resizeCanvas(w,h,true);
     state.renderW=w;state.renderH=h;
-    if (clearHistory) initFeedback();
-  } else if(clearHistory) resetFeedback();
+  }
+  // 録画とプレビューで履歴テクスチャの解像度を正しく切り替える。
+  if (clearHistory) {
+    const [hw, hh] = sizeForLimit(w, h, historyEdgeForCurrentRender());
+    if (!feedbackTextures.length || hw !== state.historyW || hh !== state.historyH) initFeedback();
+    else resetFeedback();
+  }
   resizePreview();
 }
 function setSourceDimensions(w,h,preserveHistory=false) {
@@ -866,7 +876,7 @@ function changeVideoSourceSize(w,h) {
   state.frameDirty=true;
 }
 function changeQuality(q) {
-  if (!PERFORMANCE[q] || state.isRecording || state.recordStarting || state.isExporting) return;
+  if (!PERFORMANCE[q] || state.importing || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting) return;
   state.quality=q;
   frameRate(PERFORMANCE[state.quality].fps);
   if(state.imageReady){
@@ -879,11 +889,11 @@ function changeQuality(q) {
   setStatus(`QUALITY / ${q.toUpperCase()}`);
 }
 function changeOutputQuality(q) {
-  if (!OUTPUT_PRESETS[q] || state.isRecording || state.recordStarting || state.isExporting) return;
+  if (!OUTPUT_PRESETS[q] || state.importing || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting) return;
   state.outputQuality = q;
   saveOutputPreference();
   const preset = outputPreset();
-  setStatus(`OUTPUT / ${q.toUpperCase()} · PHOTO ${preset.photo} / VIDEO ${preset.video}`);
+  setStatus(`OUTPUT / ${q.toUpperCase()} · PHOTO ${preset.photo} / VIDEO ${mobileRecording ? Math.min(preset.video, 1920) : preset.video}`);
 }
 
 function togglePreviewFocus(force) {
@@ -907,7 +917,9 @@ function resizePreview() {
 function clearPreviousSource() {
   if (state.isRecording) stopRecording();
   const video=$('sourceVideo');
-  video.pause(); video.onended=null; video.removeAttribute('src'); video.load();
+  video.pause(); video.onended=null; video.ontimeupdate=null; video.removeAttribute('src'); video.load();
+  state.videoFrameCallbacks = false;
+  state.lastVideoFrameCallback = 0;
   if (state.objectUrl) {URL.revokeObjectURL(state.objectUrl); state.objectUrl=null;}
   if (typeof ImageBitmap !== 'undefined' && state.element instanceof ImageBitmap) state.element.close();
   state.sourceGeneration++;
@@ -1021,23 +1033,34 @@ async function decodePhoto(file) {
   }
 }
 
-async function awaitVideoMetadata(video) {
-  await withTimeout(new Promise((resolve, reject) => {
-    if (video.readyState >= 1 && video.videoWidth > 0) { resolve(); return; }
-    const success = () => { cleanup(); resolve(); };
-    const failure = () => { cleanup(); reject(new Error('VIDEO DECODE FAILED')); };
+// メタデータだけでは実際にデコードできるとは限らない。最初のフレームまで待つ。
+function awaitVideoFrame(video, timeoutMs = 60000) {
+  return new Promise((resolve, reject) => {
+    let timer;
+    const events = ['loadeddata', 'canplay', 'seeked'];
     const cleanup = () => {
-      video.removeEventListener('loadedmetadata', success);
-      video.removeEventListener('error', failure);
+      clearTimeout(timer);
+      events.forEach(event => video.removeEventListener(event, ready));
+      video.removeEventListener('error', fail);
     };
-    video.addEventListener('loadedmetadata', success);
-    video.addEventListener('error', failure);
-  }), 25000, 'VIDEO LOAD TIMEOUT');
-  if (!video.videoWidth || !video.videoHeight) throw new Error('INVALID VIDEO DIMENSIONS');
+    const ready = () => {
+      if (video.readyState < 2 || !video.videoWidth || !video.videoHeight || video.seeking) return;
+      cleanup(); resolve();
+    };
+    const fail = () => {
+      cleanup();
+      const code = video.error?.code;
+      reject(new Error(code === 4 || code === 3 ? 'VIDEO CODEC UNSUPPORTED — TRY H.264 MP4' : 'VIDEO LOAD FAILED'));
+    };
+    events.forEach(event => video.addEventListener(event, ready));
+    video.addEventListener('error', fail);
+    timer = setTimeout(() => { cleanup(); reject(new Error('VIDEO FRAME TIMEOUT — TRY H.264 MP4')); }, timeoutMs);
+    if (video.error) fail(); else ready();
+  });
 }
 
 async function openFile(file) {
-  if (!file || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting) return;
+  if (!file || state.importing || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting) return;
   if (!gl || !sourceCtx || !program || state.renderingError) {
     setStatus('WEBGL INIT FAILED — RELOAD', true);
     return;
@@ -1049,6 +1072,11 @@ async function openFile(file) {
     /\.(heic|heif|avif|png|jpe?g|webp|gif|bmp|tiff?)$/i.test(name);
   if (!isVideo && !isImage) { setStatus('UNSUPPORTED MEDIA TYPE', true); return; }
   const ticket = ++state.importGeneration;
+  const previousVideo = state.type === 'video' ? state.element : null;
+  const resumePrevious = previousVideo && !previousVideo.paused;
+  if (previousVideo) previousVideo.pause();
+  state.importing = true;
+  syncRecordControls(false);
   setStatus(isVideo ? 'LOADING VIDEO' : 'DECODING IMAGE');
   let prepared = null;
   let videoCommitted = false;
@@ -1081,59 +1109,59 @@ async function openFile(file) {
       setStatus(canRecord() ? 'IMAGE READY' : 'IMAGE READY / RECORD UNSUPPORTED');
     } else {
       const probeUrl = URL.createObjectURL(file);
-      const probe = document.createElement('video');
-      probe.preload = 'metadata';
-      probe.muted = true;
-      probe.playsInline = true;
-      probe.src = probeUrl;
-      probe.load();
+      const video = document.createElement('video');
+      video.preload = 'auto';
+      video.muted = true;
+      video.defaultMuted = true;
+      video.playsInline = true;
+      video.setAttribute('webkit-playsinline', '');
+      video.style.display = 'none';
+      document.body.appendChild(video);
+      // 成功するまで現在の素材を保持し、成功したデコーダーをそのまま再利用する。
+      // 大きな MOV/MP4 を2回読み込む処理をなくす。
       try {
-        await awaitVideoMetadata(probe);
+        video.src = probeUrl;
+        video.load();
+        // Some mobile browsers defer loading frame data until playback is
+        // requested. Muted playback is best-effort; decoding still has a timeout.
+        const priming = video.play();
+        if (priming) priming.catch(() => {});
+        await awaitVideoFrame(video);
+        video.pause();
       } catch (error) {
-        probe.removeAttribute('src');
-        probe.load();
+        video.removeAttribute('src');
+        video.load();
+        video.remove();
         URL.revokeObjectURL(probeUrl);
         throw error;
       }
-      const videoWidth = probe.videoWidth;
-      const videoHeight = probe.videoHeight;
-      probe.pause();
-      probe.removeAttribute('src');
-      probe.load();
-      if (ticket !== state.importGeneration) {
-        URL.revokeObjectURL(probeUrl);
-        return;
-      }
-      // Commit only after the incoming video has decoded successfully.
       clearPreviousSource();
       videoCommitted = true;
+      $('sourceVideo').replaceWith(video);
+      video.id = 'sourceVideo';
       state.type = 'video';
       state.fileName = name;
-      const video = $('sourceVideo');
       state.element = video;
       state.objectUrl = probeUrl;
       video.loop = true;
-      video.muted = true;
-      video.playsInline = true;
-      video.src = state.objectUrl;
-      video.load();
-      await awaitVideoMetadata(video);
-      if (ticket !== state.importGeneration) return;
-      setSourceDimensions(videoWidth, videoHeight);
+      setSourceDimensions(video.videoWidth, video.videoHeight);
       state.imageReady = true;
       state.videoReady = true;
       state.frameDirty = true;
-      video.ontimeupdate = () => { state.frameDirty = true; };
-      if (typeof video.requestVideoFrameCallback === 'function') {
+      state.videoFrameCallbacks = typeof video.requestVideoFrameCallback === 'function';
+      if (state.videoFrameCallbacks) {
         const generation = state.sourceGeneration;
         const onVideoFrame = () => {
           if (state.sourceGeneration !== generation || state.type !== 'video') return;
           state.frameDirty = true;
+          state.lastVideoFrameCallback = performance.now();
           video.requestVideoFrameCallback(onVideoFrame);
         };
         video.requestVideoFrameCallback(onVideoFrame);
+      } else {
+        video.ontimeupdate = () => { state.frameDirty = true; };
       }
-      video.onended = () => { if (state.isRecording) stopRecording(); };
+      video.onended = () => { if (state.isRecording) stopRecording('SOURCE END'); };
       $('sourceTag').textContent = 'VIDEO';
       $('assetName').textContent = name;
       $('timecode').textContent = secondsToClock(0);
@@ -1146,7 +1174,7 @@ async function openFile(file) {
       $('playLabel').textContent = 'PAUSE';
       $('playIcon').textContent = 'Ⅱ';
       let started = true;
-      try { await video.play(); } catch {
+      try { await withTimeout(video.play(), 5000, 'VIDEO PLAYBACK TIMEOUT'); } catch {
         started = false;
         $('playLabel').textContent = 'PLAY';
         $('playIcon').textContent = '▶';
@@ -1167,7 +1195,15 @@ async function openFile(file) {
       $('assetName').textContent = 'NO SOURCE LOADED';
       $('timecode').textContent = '';
     }
+    if (resumePrevious && state.element === previousVideo) {
+      previousVideo.play().catch(() => {
+        $('playLabel').textContent = 'PLAY'; $('playIcon').textContent = '▶';
+      });
+    }
     setStatus(`IMPORT FAILED · ${error.message}`, true);
+  } finally {
+    state.importing = false;
+    syncRecordControls(false);
   }
 }
 
@@ -1191,7 +1227,7 @@ function setStatus(message, error=false) {
   }, error ? 6500 : 2500);
 }
 function togglePlay() {
-  if (state.type!=='video'||!state.videoReady || state.recordStarting) return;
+  if (state.type!=='video'||!state.videoReady || state.importing || state.recordStarting || state.recordStopping) return;
   const v=state.element;
   if (state.isRecording) {stopRecording();return;}
   if (v.paused) {
@@ -1211,7 +1247,8 @@ function safeBaseName(name) {
 function downloadBlob(blob,name) {
   const url=URL.createObjectURL(blob);
   const a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();
-  setTimeout(()=>URL.revokeObjectURL(url),30000);
+  // 大容量ファイルのダウンロードを iOS が引き継ぐまで URL を維持する。
+  setTimeout(()=>URL.revokeObjectURL(url),300000);
 }
 async function shareOrSave(blob,name,preferShare=true) {
   const file=new File([blob],name,{type:blob.type});
@@ -1222,7 +1259,7 @@ async function shareOrSave(blob,name,preferShare=true) {
   downloadBlob(blob,name);
 }
 async function saveStill() {
-  if (!state.imageReady || state.isRecording || state.recordStarting || state.isExporting) return;
+  if (!state.imageReady || state.importing || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting) return;
   state.isExporting = true;
   syncRecordControls(false);
   const originalPurpose = state.renderPurpose;
@@ -1285,23 +1322,31 @@ function canRecord() {
   return !!canvas && typeof canvas.captureStream === 'function' &&
     typeof MediaRecorder !== 'undefined';
 }
-function pickMimeType() {
-  if (typeof MediaRecorder === 'undefined') return '';
-  const apple = /iPhone|iPad|iPod|Macintosh/i.test(navigator.userAgent) &&
-    !/Chrome|CriOS|Edg/i.test(navigator.userAgent);
+function recorderMimeTypes() {
+  const mp4 = ['video/mp4;codecs=avc1', 'video/mp4'];
   const webm = ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm'];
-  const mp4 = ['video/mp4;codecs=avc1.42E01E', 'video/mp4'];
-  const ordered = apple ? [...mp4, ...webm] : [...webm, ...mp4];
-  if (typeof MediaRecorder.isTypeSupported !== 'function') return '';
-  return ordered.find(mime => MediaRecorder.isTypeSupported(mime)) || '';
+  // H.264/MP4 は写真アプリなどへの取り込み互換性を優先する。
+  const ordered = [...mp4, ...webm];
+  return ordered.filter(mime => typeof MediaRecorder.isTypeSupported !== 'function' || MediaRecorder.isTypeSupported(mime));
+}
+function createRecorder(stream, bitrate) {
+  let error;
+  for (const mime of [...recorderMimeTypes(), '']) {
+    try {
+      return new MediaRecorder(stream, { videoBitsPerSecond: bitrate, ...(mime ? {mimeType: mime} : {}) });
+    } catch (e) { error = e; }
+  }
+  throw error || new Error('ENCODER UNAVAILABLE');
 }
 function syncRecordControls(busy = false) {
-  const locked = busy || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting;
+  const locked = busy || state.importing || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting;
   // REC remains clickable during capture: the same button becomes STOP.
   // Only disable it during start/finish transitions, not while isRecording=true.
-  $('recordButton').disabled = busy || state.recordStarting || state.recordStopping || state.isExporting ||
+  $('recordButton').disabled = busy || state.importing || state.recordStarting || state.recordStopping || state.isExporting ||
     (!state.isRecording && (!state.imageReady || !canRecord()));
   $('importButton').disabled = locked;
+  $('recordLoop').hidden = state.type !== 'video' || !state.videoReady;
+  $('recordLoop').disabled = locked;
   $('playButton').disabled = locked || state.type !== 'video' || !state.videoReady;
   $('saveButton').disabled = locked || !state.imageReady;
   $('renderQuality').disabled = locked;
@@ -1310,13 +1355,15 @@ function syncRecordControls(busy = false) {
   $('actionbar').classList.toggle('has-video', state.type === 'video' && state.imageReady);
 }
 async function startRecording() {
-  if (!state.imageReady || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting || document.hidden || state.renderingError) return;
+  if (!state.imageReady || state.importing || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting || document.hidden || state.renderingError) return;
   if (!canRecord()) {
     setStatus('RECORD UNSUPPORTED IN THIS BROWSER', true);
     return;
   }
   state.recordStarting = true;
   state.recordStopping = false;
+  state.stopReason = '';
+  state.recordStoppedAt = 0;
   syncRecordControls(true);
   clearExport();
   let stream = null;
@@ -1327,20 +1374,18 @@ async function startRecording() {
     if (videoInput) {
       if (!state.videoReady) throw new Error('VIDEO NOT READY');
       video.pause();
-      video.loop = false;
+      video.loop = state.loopRecording;
       if (video.currentTime > 0.01) {
         video.currentTime = 0;
-        if (video.seeking) await new Promise((resolve, reject) => {
-          const timeout = setTimeout(() => reject(new Error('VIDEO SEEK TIMEOUT')), 4000);
-          video.addEventListener('seeked', () => { clearTimeout(timeout); resolve(); }, { once:true });
-        });
+        await awaitVideoFrame(video, 15000);
       }
     }
     if (document.hidden || state.renderingError) throw new Error('RECORDING INTERRUPTED');
     const preset = outputPreset();
-    const [recordW, recordH] = sizeForLimit(
-      state.originalW, state.originalH, preset.video
+    const {width: recordW, height: recordH, fps, bitrate} = recordSettings(
+      state.originalW, state.originalH, preset, state.quality
     );
+    frameRate(fps);
     state.renderPurpose = 'record';
     if (videoInput) {
       changeVideoSourceSize(recordW, recordH);
@@ -1354,19 +1399,8 @@ async function startRecording() {
     state.frameTime = videoInput ? video.currentTime : -1;
     renderFrame(performance.now() * .001);
 
-    stream = canvas.captureStream(PERFORMANCE[state.quality].fps);
-    const mime = pickMimeType();
-    const options = {
-      videoBitsPerSecond: recordBitrate(recordW, recordH, preset)
-    };
-    if (mime) options.mimeType = mime;
-    let recorder;
-    try {
-      recorder = new MediaRecorder(stream, options);
-    } catch (codecError) {
-      if (!mime) throw codecError;
-      recorder = new MediaRecorder(stream, { videoBitsPerSecond: options.videoBitsPerSecond });
-    }
+    stream = canvas.captureStream(fps);
+    const recorder = createRecorder(stream, bitrate);
     const chunks = [];
     state.stream = stream;
     state.recorder = recorder;
@@ -1381,23 +1415,24 @@ async function startRecording() {
       bytesRecorded += event.data.size;
       if (bytesRecorded >= MAX_RECORD_BYTES && state.recorder === recorder && state.isRecording) {
         sizeLimited = true;
-        stopRecording();
+        stopRecording('SIZE LIMIT');
       }
     };
     const finishRecording = () => {
       if (stopHandled) return;
       stopHandled = true;
+      if (!state.stopReason) recordError = recordError || 'ENCODER STOPPED';
       if (stopWatchdog !== null) clearTimeout(stopWatchdog);
       recorder.ondataavailable = null;
       recorder.onerror = null;
       recorder.onstop = null;
       stream.getTracks().forEach(track => track.stop());
       const elapsed = Math.min(MAX_RECORD_SECONDS,
-        Math.max(0, (performance.now() - state.recordStartedAt) / 1000));
+        Math.max(0, ((state.recordStoppedAt || performance.now()) - state.recordStartedAt) / 1000));
       state.recordDuration = elapsed;
       // Assemble data before restoring any GPU resources. Even if preview
       // restoration fails, the captured file remains accessible to the user.
-      const mimeActual = recorder.mimeType || mime || 'video/webm';
+      const mimeActual = (chunks.find(chunk => chunk.type)?.type || recorder.mimeType || 'video/webm').split(';')[0];
       const extension = /mp4/i.test(mimeActual) ? 'mp4' : 'webm';
       const blob = chunks.length ? new Blob(chunks, { type: mimeActual }) : null;
       chunks.length = 0;
@@ -1413,16 +1448,18 @@ async function startRecording() {
       state.finishRecording = null;
       state.armStopWatchdog = null;
       state.renderPurpose = 'preview';
+      frameRate(PERFORMANCE[state.quality].fps);
       document.body.classList.remove('is-recording');
       $('recordLabel').textContent = 'RECORD';
       $('recState').textContent = '';
       try {
         if (videoInput && state.type === 'video') {
+          video.pause();
           video.loop = true;
           $('playLabel').textContent = 'PLAY';
           $('playIcon').textContent = '▶';
         }
-        if (state.imageReady) {
+        if (state.imageReady && !state.renderingError) {
           setSourceDimensions(state.originalW, state.originalH);
           if (state.type === 'photo') {
             sourceCtx.drawImage(state.element, 0, 0, state.sourceW, state.sourceH);
@@ -1443,27 +1480,30 @@ async function startRecording() {
         setStatus(recordError ? `RECORD FAILED: ${recordError}` : 'NO VIDEO DATA / TRY STANDARD OUTPUT', true);
         return;
       }
-      $('exportDetails').textContent = `${secondsToClock(elapsed)} / ${recordW} × ${recordH} / ${extension.toUpperCase()} / SILENT / ${(state.recordedBlob.size / 1048576).toFixed(1)} MB`;
+      $('exportDetails').textContent = `${secondsToClock(elapsed)} / ${recordW} × ${recordH} / ${extension.toUpperCase()} / ${fps} FPS / SILENT / ${(state.recordedBlob.size / 1048576).toFixed(1)} MB`;
       $('exportPanel').hidden = false;
       try {
         const file = new File([state.recordedBlob], state.recordedName, { type: state.recordedBlob.type });
         $('shareVideo').disabled = !(navigator.share && navigator.canShare && navigator.canShare({ files: [file] }));
       } catch (_) { $('shareVideo').disabled = true; }
-      setStatus(recordError ? 'PARTIAL VIDEO / CHECK FILE' : sizeLimited ? 'SIZE LIMIT / VIDEO READY' : 'VIDEO READY / SAVE FILE');
+      const issue = recordError || (['GPU CONTEXT LOST', 'RENDER ERROR', 'BACKGROUND', 'ENCODER ERROR'].includes(state.stopReason) ? state.stopReason : '');
+      $('exportHeading').textContent = issue ? 'PARTIAL VIDEO · CHECK FILE' : 'VIDEO READY';
+      $('exportDetails').textContent += issue ? ` / ${issue}` : state.stopReason ? ` / ${state.stopReason}` : '';
+      setStatus(issue ? 'PARTIAL VIDEO / CHECK FILE' : sizeLimited ? 'SIZE LIMIT / VIDEO READY' : 'VIDEO READY / SAVE FILE', !!issue);
     };
     recorder.onerror = event => {
       recordError = event.error?.message || 'ENCODER ERROR';
       setStatus(`RECORD ERROR: ${recordError}`, true);
-      stopRecording();
+      stopRecording('ENCODER ERROR');
     };
     recorder.onstop = finishRecording;
     // Browser encoders occasionally fail to dispatch the final stop event.
     // The timeout releases the UI and preserves any chunks already received.
     state.finishRecording = finishRecording;
     state.armStopWatchdog = () => {
-      stopWatchdog = setTimeout(() => { recordError = recordError || 'FINALIZATION TIMEOUT'; finishRecording(); }, 12000);
+      if (stopWatchdog === null) stopWatchdog = setTimeout(() => { recordError = recordError || 'FINALIZATION TIMEOUT'; finishRecording(); }, 45000);
     };
-    recorder.start(1000);
+    recorder.start(2000);
     state.recordStartedAt = performance.now();
     state.recordStarting = false;
     state.isRecording = true;
@@ -1481,17 +1521,18 @@ async function startRecording() {
       } catch (playError) {
         if (state.recorder === recorder && state.isRecording) {
           recordError = playError.message;
-          stopRecording();
+          stopRecording('ENCODER ERROR');
         }
         return;
       }
     }
-    if (state.recorder === recorder && state.isRecording) setStatus(videoInput ? 'RECORDING VIDEO · 5 MIN MAX' : 'RECORDING STILL · 5 MIN MAX');
+    if (state.recorder === recorder && state.isRecording) setStatus(`RECORDING · ${recordW} × ${recordH} / ${fps} FPS · 5 MIN MAX`);
   } catch (error) {
     state.renderPurpose = 'preview';
+    frameRate(PERFORMANCE[state.quality].fps);
     if (state.recorder && state.recorder.state !== 'inactive') {
       state.recorder.onstop = null;
-      state.recorder.stop();
+      try { state.recorder.stop(); } catch (_) { /* Encoder already failed. */ }
     }
     if (stream) stream.getTracks().forEach(track => track.stop());
     state.isRecording = false;
@@ -1504,20 +1545,21 @@ async function startRecording() {
     document.body.classList.remove('is-recording');
     $('recordLabel').textContent = 'RECORD';
     $('recState').textContent = '';
-    if (state.imageReady) {
+    if (videoInput && state.type === 'video') {
+      video.pause();
+      video.loop = true;
+    }
+    try {
       if (videoInput && state.type === 'video') {
-        video.loop = true;
         $('playLabel').textContent = 'PLAY';
         $('playIcon').textContent = '▶';
       }
-      setSourceDimensions(state.originalW, state.originalH);
-      if (state.type === 'photo') {
-        sourceCtx.drawImage(state.element,0,0,state.sourceW,state.sourceH);
-        uploadSource();
-        state.frameDirty = false;
-      } else {
+      if (state.imageReady && !state.renderingError) {
+        setSourceDimensions(state.originalW, state.originalH);
         state.frameDirty = true;
       }
+    } catch (restoreError) {
+      console.error('Preview restoration failed:', restoreError);
     }
     syncRecordControls(false);
     setStatus(`RECORD FAILED: ${error.message}`, true);
@@ -1526,31 +1568,28 @@ async function startRecording() {
     if (!started) syncRecordControls(false);
   }
 }
-function stopRecording() {
+function stopRecording(reason = 'MANUAL STOP') {
   if (state.recordStopping || !state.isRecording || !state.recorder) return;
   const recorder = state.recorder;
   state.recordStopping = true;
+  state.recordStoppedAt = performance.now();
+  state.stopReason = reason;
   state.isRecording = false;
   $('recordLabel').textContent = 'FINISHING';
   $('recState').textContent = '● ENDING';
   if (state.type === 'video' && state.element) state.element.pause();
   syncRecordControls(false);
   try {
-    // Flush buffered encoder data when the browser supports it.
-    if (recorder.state !== 'inactive') {
-      if (typeof recorder.requestData === 'function') {
-        try { recorder.requestData(); } catch (_) { /* Optional encoder flush. */ }
-      }
-      recorder.stop();
-    } else if (typeof state.finishRecording === 'function') {
-      state.finishRecording();
-      return;
-    }
+    // stop() 自体が最終 dataavailable を発火する。追加の requestData や
+    // inactive 判定での即時確定は避け、onstop まで最終チャンクを待つ。
+    if (recorder.state !== 'inactive') recorder.stop();
     if (typeof state.armStopWatchdog === 'function') state.armStopWatchdog();
   } catch (error) {
     console.error('Stop recording failed:', error);
-    if (typeof state.finishRecording === 'function') state.finishRecording();
-    else {
+    if (typeof state.armStopWatchdog === 'function') {
+      state.stopReason = 'ENCODER ERROR';
+      state.armStopWatchdog();
+    } else {
       state.recordStopping = false;
       state.isRecording = false;
       state.recordStarting = false;
@@ -1905,6 +1944,13 @@ function bindEvents() {
   $('playButton').addEventListener('click',togglePlay);
   $('saveButton').addEventListener('click',saveStill);
   $('recordButton').addEventListener('click',()=>state.isRecording?stopRecording():startRecording());
+  $('recordLoop').addEventListener('click', () => {
+    if (state.isRecording || state.recordStarting || state.recordStopping) return;
+    state.loopRecording = !state.loopRecording;
+    $('recordLoop').textContent = state.loopRecording ? 'REC LOOP ON' : 'REC LOOP OFF';
+    $('recordLoop').setAttribute('aria-pressed', String(state.loopRecording));
+    setStatus(state.loopRecording ? 'VIDEO WILL LOOP UNTIL STOP / 5 MIN' : 'RECORD ONCE / SOURCE END');
+  });
   $('closeExport').addEventListener('click',()=>$('exportPanel').hidden=true);
   $('downloadVideo').addEventListener('click',()=>{
     if(state.recordedBlob)downloadBlob(state.recordedBlob,state.recordedName);
@@ -1934,7 +1980,7 @@ function bindEvents() {
   window.addEventListener('resize',resizePreview,{passive:true});
   if (typeof ResizeObserver!=='undefined') new ResizeObserver(resizePreview).observe($('stage'));
   document.addEventListener('visibilitychange',()=>{
-    if(document.hidden&&state.isRecording)stopRecording();
+    if(document.hidden&&state.isRecording)stopRecording('BACKGROUND');
   });
   setMode(0);
   updateVariantUI();
@@ -1943,6 +1989,7 @@ function bindEvents() {
   $('trail').value = Math.round(state.trail * 100);
   updateTrailUI();
   $('renderQuality').value=state.quality;
+  if (mobileRecording) $('outputQuality').querySelector('[value=max]').textContent = 'MAX / 4096 / 1080P';
   $('outputQuality').value=state.outputQuality;
   $('depthValue').textContent=String(Math.round(state.depth*100)).padStart(2,'0');
   $('erosionValue').textContent=String(Math.round(state.erosion*100)).padStart(2,'0');
@@ -1955,7 +2002,7 @@ function bindEvents() {
     if(state.isRecording){
       const elapsed=Math.min(MAX_RECORD_SECONDS,(performance.now()-state.recordStartedAt)/1000);
       $('recState').textContent=`● REC ${secondsToClock(elapsed)}`;
-      if (elapsed >= MAX_RECORD_SECONDS) stopRecording();
+      if (elapsed >= MAX_RECORD_SECONDS) stopRecording('5 MIN LIMIT');
     }
   },250);
 }
