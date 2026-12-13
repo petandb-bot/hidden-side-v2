@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hidden Side — 動画読み込み診断</title>
+<style>
+body{font:16px/1.6 system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:20px;max-width:700px;margin-inline:auto}h1{font-size:22px}button,input{font:inherit;max-width:100%;margin:8px 0}button{background:#302c35;color:white;border:1px solid #8b8092;padding:12px;border-radius:5px}video{display:block;width:100%;max-height:200px;background:#222}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;padding:12px;background:#242126}label{display:block}small{color:#bbb}#status{color:#e8c8f1}a{color:#d4bbec}
+</style>
+</head>
+<body>
+<h1>動画読み込み診断</h1>
+<p>加工・録画機能を使わず、iPhoneの標準動画再生だけをテストします。選択した動画は端末外へ送信されません。</p>
+<video id="video" muted playsinline webkit-playsinline controls preload="auto"></video>
+<p><button id="reference">1. 確認用 H.264 MP4 をテスト</button></p>
+<label for="file">2. 読み込めなかった動画を選ぶ（撮影でも可）</label>
+<input id="file" type="file" accept="video/*,.mov,.mp4,.m4v,.webm">
+<p id="status" aria-live="polite">テスト待ち</p>
+<button id="copy">結果をコピー</button>
+<pre id="log" aria-live="polite"></pre>
+<small>動画のファイル名や映像は結果に含めません。結果をスクリーンショットまたはコピーして共有してください。</small>
+<p><a href="../">Hidden Side に戻る</a></p>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const video = $('video');
+let busy = false, objectUrl = null;
+function log(message) { $('log').textContent += message + '\n'; }
+function describe() {
+  return 'ready=' + video.readyState + ' network=' + video.networkState +
+    ' size=' + video.videoWidth + 'x' + video.videoHeight +
+    ' error=' + (video.error ? video.error.code + ' ' + video.error.message : 'none');
+}
+function reset() {
+  video.pause(); video.removeAttribute('src'); video.load();
+  if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = null; }
+}
+function setBusy(value) {
+  busy = value; $('reference').disabled = value; $('file').disabled = value;
+  $('status').textContent = value ? '診断中…（各テスト最大12秒）' : '診断終了';
+}
+async function test(label, src, hidden = false) {
+  reset();
+  video.style.display = hidden ? 'none' : 'block';
+  if (typeof src !== 'string') { objectUrl = URL.createObjectURL(src); src = objectUrl; }
+  log('\n' + label);
+  const events = ['loadstart','loadedmetadata','loadeddata','canplay','playing','stalled','suspend','error'];
+  return new Promise(resolve => {
+    let done = false, timer, poll;
+    const finish = (result) => {
+      if (done) return; done = true; clearTimeout(timer); clearInterval(poll);
+      events.forEach(e => video.removeEventListener(e, onEvent));
+      log(result + ' · ' + describe()); video.pause(); resolve(result === 'PASS');
+    };
+    const check = () => {
+      if (video.error) finish('ERROR');
+      else if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) finish('PASS');
+    };
+    const onEvent = e => { log('  ' + e.type + ' · ' + describe()); check(); };
+    events.forEach(e => video.addEventListener(e, onEvent));
+    timer = setTimeout(() => finish('TIMEOUT'), 12000);
+    poll = setInterval(check, 200);
+    video.src = src; // Native loading; no second load() call.
+    if (!hidden) {
+      try { video.play()?.catch(e => { if (!done) log('  play(): ' + e.name); }); }
+      catch(e) { log('  play(): ' + e.name); }
+    } else video.load();
+    check();
+  });
+}
+function deadline(promise, label) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label + " TIMEOUT")), 10000); })]).finally(() => clearTimeout(timer));
+}
+async function readHeader(file) {
+  const bytes = new Uint8Array(await deadline(file.slice(0, 32).arrayBuffer(), "HEADER READ"));
+  const printable = n => n >= 32 && n <= 126 ? String.fromCharCode(n) : '.';
+  log('header: ' + Array.from(bytes, printable).join('') + ' / ' + Array.from(bytes, n => n.toString(16).padStart(2,'0')).join(' '));
+}
+function header() {
+  $('log').textContent = '';
+  log('Diagnostic 1 · ' + navigator.userAgent);
+  log('H.264 MP4: ' + (video.canPlayType('video/mp4; codecs="avc1.42E01E"') || 'no'));
+  log('QuickTime: ' + (video.canPlayType('video/quicktime') || 'no'));
+  log('HEVC MP4: ' + (video.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') || 'no'));
+  log('Service worker: ' + (navigator.serviceWorker?.controller ? 'controlled' : 'none'));
+}
+$('reference').addEventListener('click', async () => {
+  if (busy) return; setBusy(true); header();
+  try {
+    await test('A: known H.264 MP4 / HTTP', './reference.mp4?test=' + Date.now());
+    const response = await deadline(fetch('./reference.mp4?blob=' + Date.now()), 'REFERENCE FETCH');
+    if (!response.ok) throw new Error('reference fetch: ' + response.status);
+    const blob = new Blob([await deadline(response.arrayBuffer(), 'REFERENCE READ')], {type:'video/mp4'});
+    await test('B: known H.264 MP4 / local Blob', blob);
+    await test('C: known H.264 MP4 / hidden video + load()', blob, true);
+  } catch(e) { log('ERROR: ' + e.message); }
+  finally { video.style.display = 'block'; setBusy(false); }
+});
+$('file').addEventListener('change', async () => {
+  const file = $('file').files?.[0]; if (!file || busy) return;
+  setBusy(true); if (!$('log').textContent) header();
+  try {
+    const ext = (file.name.match(/\.[a-z0-9]+$/i) || ['unknown'])[0];
+    log('\nselected: ' + ext + ' · MIME=' + (file.type || 'empty') + ' · bytes=' + file.size);
+    try { await readHeader(file); } catch(e) { log('header read failed: ' + e.name); }
+    const ok = await test('D: selected file / native visible video', file);
+    if (ok) await test('E: selected file / hidden video + load()', file, true);
+    else if (file.size <= 48 * 1024 * 1024) {
+      const mime = /\.mov$/i.test(ext) ? 'video/quicktime' : /\.m4v$/i.test(ext) ? 'video/mp4' : file.type || 'video/mp4';
+      try {
+        const bytes = await deadline(file.arrayBuffer(), 'FILE READ');
+        log('File read: OK (' + bytes.byteLength + ' bytes)');
+        await test('F: selected file / copied Blob (' + mime + ')', new Blob([bytes], {type:mime}));
+      } catch(e) { log('File read failed: ' + e.name + ' ' + e.message); }
+    } else log('Copy fallback skipped: file exceeds 48 MiB');
+  } catch(e) { log('ERROR: ' + e.message); }
+  finally { video.style.display = 'block'; $('file').value = ''; setBusy(false); }
+});
+$('copy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText($('log').textContent); $('status').textContent = '結果をコピーしました'; }
+  catch { $('status').textContent = 'コピーできませんでした。画面をスクリーンショットしてください。'; }
+});
+header();
+</script>
+</body>
+</html>
