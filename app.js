@@ -1,4 +1,4 @@
-/* HIDDEN SIDE v0.4.21 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
+/* HIDDEN SIDE v0.4.22 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -44,7 +44,7 @@ const state = {
   frameDirty: false, frameTime: -1, imageReady: false,
   videoReady: false, isRecording: false, recordStarting: false, recordStopping: false, recorder: null, stream: null,
   recordStartedAt: 0, recordStoppedAt: 0, recordDuration: 0, recordedBlob: null, recordedName: '',
-  importing: false, videoFrameCallbacks: false, lastVideoFrameCallback: 0, stopReason: '', loopRecording: false,
+  importing: false, videoImportAbort: null, videoFrameCallbacks: false, lastVideoFrameCallback: 0, stopReason: '', loopRecording: false,
   pointer: [0.5, 0.5], touchForce: 0, touchTarget: 0,
   kinetic: 0, kineticTarget: 0, pointerTime: 0, pointerIsDown: false,
   activeURL: null, firstDraw: true, renderingError: false,
@@ -1033,29 +1033,66 @@ async function decodePhoto(file) {
   }
 }
 
-// メタデータだけでは実際にデコードできるとは限らない。最初のフレームまで待つ。
-function awaitVideoFrame(video, timeoutMs = 60000) {
+// 大きな MOV/MP4 ではコンテナ解析と最初のフレームの準備に時間がかかる。
+function videoImportTimeout(bytes) {
+  return bytes >= 200 * 1024 * 1024 ? 300000 : 180000;
+}
+function importAbortError() {
+  const error = new Error('IMPORT CANCELLED');
+  error.name = 'AbortError';
+  return error;
+}
+function awaitVideoFrame(video, timeoutMs = 180000, { signal, onProgress } = {}) {
   return new Promise((resolve, reject) => {
-    let timer;
-    const events = ['loadeddata', 'canplay', 'seeked'];
+    let timer, poll;
+    let finished = false;
+    const startedAt = performance.now();
+    let lastProgress = '';
+    const events = ['loadedmetadata', 'loadeddata', 'canplay', 'seeked', 'playing', 'progress', 'timeupdate'];
     const cleanup = () => {
+      finished = true;
       clearTimeout(timer);
-      events.forEach(event => video.removeEventListener(event, ready));
+      clearInterval(poll);
+      events.forEach(event => video.removeEventListener(event, check));
       video.removeEventListener('error', fail);
-    };
-    const ready = () => {
-      if (video.readyState < 2 || !video.videoWidth || !video.videoHeight || video.seeking) return;
-      cleanup(); resolve();
+      signal?.removeEventListener('abort', cancel);
     };
     const fail = () => {
       cleanup();
       const code = video.error?.code;
       reject(new Error(code === 4 || code === 3 ? 'VIDEO CODEC UNSUPPORTED — TRY H.264 MP4' : 'VIDEO LOAD FAILED'));
     };
-    events.forEach(event => video.addEventListener(event, ready));
+    const cancel = () => { cleanup(); reject(importAbortError()); };
+    const check = () => {
+      if (finished) return;
+      if (signal?.aborted) { cancel(); return; }
+      if (video.error) { fail(); return; }
+      if (video.readyState >= 2 && video.videoWidth && video.videoHeight && !video.seeking) {
+        cleanup(); resolve(); return;
+      }
+      if (onProgress) {
+        const phase = video.readyState >= 1 ? 'DECODING FRAME' : 'LOADING VIDEO';
+        const elapsed = Math.min(Math.floor(timeoutMs / 1000), Math.floor((performance.now() - startedAt) / 1000));
+        const message = `${phase} · ${secondsToClock(elapsed)} / ${secondsToClock(timeoutMs / 1000)}`;
+        if (message !== lastProgress) {
+          lastProgress = message;
+          onProgress(message);
+        }
+      }
+    };
+    events.forEach(event => video.addEventListener(event, check));
     video.addEventListener('error', fail);
-    timer = setTimeout(() => { cleanup(); reject(new Error('VIDEO FRAME TIMEOUT — TRY H.264 MP4')); }, timeoutMs);
-    if (video.error) fail(); else ready();
+    signal?.addEventListener('abort', cancel, { once: true });
+    // Safari でイベントが遅延・欠落しても、実際の readyState を定期確認する。
+    poll = setInterval(check, 250);
+    timer = setTimeout(() => {
+      check();
+      if (finished) return;
+      cleanup();
+      const phase = video.readyState >= 1 ? 'VIDEO FRAME TIMEOUT' : 'VIDEO METADATA TIMEOUT';
+      reject(new Error(`${phase} (${timeoutMs / 1000}S)`));
+    }, timeoutMs);
+    check();
   });
 }
 
@@ -1076,8 +1113,9 @@ async function openFile(file) {
   const resumePrevious = previousVideo && !previousVideo.paused;
   if (previousVideo) previousVideo.pause();
   state.importing = true;
+  state.videoImportAbort = isVideo ? new AbortController() : null;
   syncRecordControls(false);
-  setStatus(isVideo ? 'LOADING VIDEO' : 'DECODING IMAGE');
+  setStatus(isVideo ? 'LOADING VIDEO' : 'DECODING IMAGE', false, isVideo);
   let prepared = null;
   let videoCommitted = false;
   try {
@@ -1115,7 +1153,11 @@ async function openFile(file) {
       video.defaultMuted = true;
       video.playsInline = true;
       video.setAttribute('webkit-playsinline', '');
-      video.style.display = 'none';
+      // WebKit can defer video decoding when display:none is used.
+      // Keep a tiny muted element attached without making it a visible preview.
+      video.setAttribute('aria-hidden', 'true');
+      Object.assign(video.style, { position: 'fixed', left: '0', top: '0', width: '2px',
+        height: '2px', opacity: '0.01', pointerEvents: 'none', zIndex: '-1' });
       document.body.appendChild(video);
       // 成功するまで現在の素材を保持し、成功したデコーダーをそのまま再利用する。
       // 大きな MOV/MP4 を2回読み込む処理をなくす。
@@ -1124,9 +1166,11 @@ async function openFile(file) {
         video.load();
         // Some mobile browsers defer loading frame data until playback is
         // requested. Muted playback is best-effort; decoding still has a timeout.
-        const priming = video.play();
-        if (priming) priming.catch(() => {});
-        await awaitVideoFrame(video);
+        try { video.play()?.catch(() => {}); } catch (_) { /* Preload can still complete. */ }
+        await awaitVideoFrame(video, videoImportTimeout(file.size), {
+          signal: state.videoImportAbort.signal,
+          onProgress: message => setStatus(message, false, true)
+        });
         video.pause();
       } catch (error) {
         video.removeAttribute('src');
@@ -1135,6 +1179,8 @@ async function openFile(file) {
         URL.revokeObjectURL(probeUrl);
         throw error;
       }
+      state.videoImportAbort = null;
+      syncRecordControls(false);
       clearPreviousSource();
       videoCommitted = true;
       $('sourceVideo').replaceWith(video);
@@ -1174,7 +1220,8 @@ async function openFile(file) {
       $('playLabel').textContent = 'PAUSE';
       $('playIcon').textContent = 'Ⅱ';
       let started = true;
-      try { await withTimeout(video.play(), 5000, 'VIDEO PLAYBACK TIMEOUT'); } catch {
+      setStatus('VIDEO READY / STARTING PLAYBACK', false, true);
+      try { await withTimeout(video.play(), 15000, 'VIDEO PLAYBACK TIMEOUT'); } catch {
         started = false;
         $('playLabel').textContent = 'PLAY';
         $('playIcon').textContent = '▶';
@@ -1184,7 +1231,7 @@ async function openFile(file) {
     }
   } catch (error) {
     if (ticket !== state.importGeneration) return;
-    console.error('Import failed:', {name, type:file.type, bytes:file.size}, error);
+    if (error.name !== 'AbortError') console.error('Import failed:', {name, type:file.type, bytes:file.size}, error);
     // A probe/decode failure must not clear the previously displayed image or video.
     if (isVideo && videoCommitted) {
       clearPreviousSource();
@@ -1200,8 +1247,10 @@ async function openFile(file) {
         $('playLabel').textContent = 'PLAY'; $('playIcon').textContent = '▶';
       });
     }
-    setStatus(`IMPORT FAILED · ${error.message}`, true);
+    if (error.name === 'AbortError') setStatus('IMPORT CANCELLED');
+    else setStatus(`IMPORT FAILED · ${error.message}`, true);
   } finally {
+    state.videoImportAbort = null;
     state.importing = false;
     syncRecordControls(false);
   }
@@ -1214,13 +1263,15 @@ function secondsToClock(t) {
 }
 // Status is transient and never consumes stage height or blocks a footer control.
 let statusHideTimer = null;
-function setStatus(message, error=false) {
+function setStatus(message, error=false, persistent=false) {
   const el = $('status');
   if (!el) return;
   el.textContent = message;
   el.classList.toggle('is-error', !!error);
   el.classList.add('is-visible');
   if (statusHideTimer !== null) clearTimeout(statusHideTimer);
+  statusHideTimer = null;
+  if (persistent) return;
   statusHideTimer = setTimeout(() => {
     el.classList.remove('is-visible');
     statusHideTimer = null;
@@ -1344,7 +1395,12 @@ function syncRecordControls(busy = false) {
   // Only disable it during start/finish transitions, not while isRecording=true.
   $('recordButton').disabled = busy || state.importing || state.recordStarting || state.recordStopping || state.isExporting ||
     (!state.isRecording && (!state.imageReady || !canRecord()));
-  $('importButton').disabled = locked;
+  const canCancelImport = !!state.videoImportAbort;
+  $('importButton').disabled = locked && !canCancelImport;
+  $('emptyImport').disabled = locked && !canCancelImport;
+  $('importLabel').textContent = canCancelImport ? 'CANCEL LOAD' : 'OPEN FILE';
+  $('importIcon').textContent = canCancelImport ? '×' : '+';
+  $('emptyImport').innerHTML = canCancelImport ? 'CANCEL <span>×</span>' : 'IMPORT <span>+</span>';
   $('recordLoop').hidden = state.type !== 'video' || !state.videoReady;
   $('recordLoop').disabled = locked;
   $('playButton').disabled = locked || state.type !== 'video' || !state.videoReady;
@@ -1377,7 +1433,7 @@ async function startRecording() {
       video.loop = state.loopRecording;
       if (video.currentTime > 0.01) {
         video.currentTime = 0;
-        await awaitVideoFrame(video, 15000);
+        await awaitVideoFrame(video, 45000);
       }
     }
     if (document.hidden || state.renderingError) throw new Error('RECORDING INTERRUPTED');
@@ -1934,8 +1990,12 @@ function bindEvents() {
   });
   $('renderQuality').addEventListener('change',e=>changeQuality(e.target.value));
   $('outputQuality').addEventListener('change',e=>changeOutputQuality(e.target.value));
-  $('importButton').addEventListener('click',()=>{if(!state.isRecording && !state.recordStarting)$('fileInput').click();});
-  $('emptyImport').addEventListener('click',()=>$('fileInput').click());
+  const openOrCancel = () => {
+    if (state.videoImportAbort) { state.videoImportAbort.abort(); return; }
+    if (!state.importing && !state.isRecording && !state.recordStarting && !state.recordStopping && !state.isExporting) $('fileInput').click();
+  };
+  $('importButton').addEventListener('click', openOrCancel);
+  $('emptyImport').addEventListener('click', openOrCancel);
   $('fileInput').addEventListener('change',async event=>{
     const f=event.target.files?.[0];
     event.target.value='';
@@ -2026,6 +2086,23 @@ function updateTouch(event) {
 document.addEventListener('DOMContentLoaded',()=>{
   bindEvents();
   if ('serviceWorker' in navigator && location.protocol==='https:') {
-    navigator.serviceWorker.register('./sw.js', {updateViaCache:'none'}).catch(()=>{});
+    const sw = navigator.serviceWorker;
+    let hadController = !!sw.controller;
+    sw.addEventListener('controllerchange', () => {
+      if (!hadController) { hadController = true; return; }
+      // Only reload an empty, idle app; never destroy an imported or unsaved result.
+      if (!state.imageReady && !state.importing && !state.isExporting &&
+          !state.recordStarting && !state.isRecording && !state.recordStopping && !state.recordedBlob) {
+        location.reload();
+      } else {
+        setStatus('UPDATE READY · REOPEN AFTER SAVING');
+      }
+    });
+    sw.register('./sw.js', {updateViaCache:'none'}).then(registration => {
+      registration.update().catch(() => {});
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) registration.update().catch(() => {});
+      });
+    }).catch(()=>{});
   }
 });

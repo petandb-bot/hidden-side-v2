@@ -27,7 +27,7 @@ function harness() {
     console, Blob, File, MediaRecorder: Recorder,
     navigator: { userAgent: 'iPhone', maxTouchPoints: 5 },
     document: { getElementById: element, addEventListener() {}, hidden: false, body: {classList: cls} },
-    performance: { now: () => now }, frameRate() {}, setTimeout, clearTimeout
+    performance: { now: () => now }, frameRate() {}, setTimeout, clearTimeout, setInterval, clearInterval
   });
   const run = code => vm.runInContext(code, context);
   run(source);
@@ -155,4 +155,49 @@ test('single-pass video recording stops when the source ends', async () => {
   assert.equal(h.run('state.stopReason'), 'SOURCE END');
   h.run("state.recorder.ondataavailable({data:new Blob(['clip'],{type:'video/mp4'})}); state.recorder.onstop()");
   assert.equal(h.run('state.recordDuration'), 5);
+});
+
+test('video import allows three minutes, or five for files at least 200 MiB', () => {
+  const h = harness();
+  assert.equal(h.run('videoImportTimeout(10 * 1024 * 1024)'), 180000);
+  assert.equal(h.run('videoImportTimeout(200 * 1024 * 1024 - 1)'), 180000);
+  assert.equal(h.run('videoImportTimeout(200 * 1024 * 1024)'), 300000);
+  assert.equal(h.run('videoImportTimeout(1024 * 1024 * 1024)'), 300000);
+});
+
+test('video import succeeds when readyState changes without a media event', async () => {
+  const h = harness();
+  const video = new EventTarget();
+  Object.assign(video, {readyState: 1, videoWidth: 1920, videoHeight: 1080, seeking: false});
+  const messages = [];
+  const promise = h.run('awaitVideoFrame')(video, 1000, {onProgress: message => messages.push(message)});
+  assert.match(messages[0], /DECODING FRAME/);
+  video.readyState = 2;
+  await promise;
+});
+
+test('video import cancel rejects immediately and cleans up listeners', async () => {
+  const h = harness();
+  const video = new EventTarget();
+  Object.assign(video, {readyState: 0, videoWidth: 0, videoHeight: 0, seeking: false});
+  const controller = new AbortController();
+  const promise = h.run('awaitVideoFrame')(video, 180000, {signal: controller.signal});
+  controller.abort();
+  await assert.rejects(promise, {name: 'AbortError', message: 'IMPORT CANCELLED'});
+});
+
+test('video import distinguishes metadata timeout from first-frame timeout', async () => {
+  const h = harness();
+  const video = new EventTarget();
+  Object.assign(video, {readyState: 0, videoWidth: 0, videoHeight: 0, seeking: false});
+  await assert.rejects(h.run('awaitVideoFrame')(video, 10), /VIDEO METADATA TIMEOUT/);
+  Object.assign(video, {readyState: 1, videoWidth: 1920, videoHeight: 1080});
+  await assert.rejects(h.run('awaitVideoFrame')(video, 10), /VIDEO FRAME TIMEOUT/);
+});
+
+test('unsupported video codecs fail immediately instead of waiting for a timeout', async () => {
+  const h = harness();
+  const video = new EventTarget();
+  Object.assign(video, {readyState: 0, videoWidth: 0, videoHeight: 0, error: {code: 4}});
+  await assert.rejects(h.run('awaitVideoFrame')(video, 300000), /VIDEO CODEC UNSUPPORTED/);
 });
