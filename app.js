@@ -1,4 +1,4 @@
-/* HIDDEN SIDE v0.4.25 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
+/* HIDDEN SIDE v0.4.26 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -1073,38 +1073,15 @@ async function openFile(file) {
       syncRecordControls(false);
       setStatus(canRecord() ? 'IMAGE READY' : 'IMAGE READY / RECORD UNSUPPORTED');
     } else {
-      const probeUrl = URL.createObjectURL(file);
-      const probe = document.createElement('video');
-      probe.preload = 'metadata';
-      probe.muted = true;
-      probe.playsInline = true;
-      probe.src = probeUrl;
-      probe.load();
-      try {
-        await awaitVideoMetadata(probe);
-      } catch (error) {
-        probe.removeAttribute('src');
-        probe.load();
-        URL.revokeObjectURL(probeUrl);
-        throw error;
-      }
-      const videoWidth = probe.videoWidth;
-      const videoHeight = probe.videoHeight;
-      probe.pause();
-      probe.removeAttribute('src');
-      probe.load();
-      if (ticket !== state.importGeneration) {
-        URL.revokeObjectURL(probeUrl);
-        return;
-      }
-      // Commit only after the incoming video has decoded successfully.
+      // Restore the single-element video import used in v0.4.7.
+      // Do not open and discard a separate decoder for native camera files.
       clearPreviousSource();
       videoCommitted = true;
       state.type = 'video';
       state.fileName = name;
       const video = $('sourceVideo');
       state.element = video;
-      state.objectUrl = probeUrl;
+      state.objectUrl = URL.createObjectURL(file);
       video.loop = true;
       video.muted = true;
       video.playsInline = true;
@@ -1112,7 +1089,7 @@ async function openFile(file) {
       video.load();
       await awaitVideoMetadata(video);
       if (ticket !== state.importGeneration) return;
-      setSourceDimensions(videoWidth, videoHeight);
+      setSourceDimensions(video.videoWidth, video.videoHeight);
       state.imageReady = true;
       state.videoReady = true;
       state.frameDirty = true;
@@ -1150,7 +1127,7 @@ async function openFile(file) {
   } catch (error) {
     if (ticket !== state.importGeneration) return;
     console.error('Import failed:', {name, type:file.type, bytes:file.size}, error);
-    // A probe/decode failure must not clear the previously displayed image or video.
+    // Only discard a video source that this import has committed.
     if (isVideo && videoCommitted) {
       clearPreviousSource();
       $('emptyState').hidden = false;
@@ -1874,9 +1851,10 @@ function bindEvents() {
   $('importButton').addEventListener('click',()=>{if(!state.isRecording && !state.recordStarting)$('fileInput').click();});
   $('emptyImport').addEventListener('click',()=>$('fileInput').click());
   $('fileInput').addEventListener('change',async event=>{
-    const f=event.target.files?.[0];
-    event.target.value='';
+    const input=event.target;
+    const f=input.files?.[0];
     if(f)await openFile(f);
+    if(input.files?.[0]===f) input.value='';
   });
   $('playButton').addEventListener('click',togglePlay);
   $('saveButton').addEventListener('click',saveStill);
