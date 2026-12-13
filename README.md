@@ -1,10 +1,10 @@
-# HIDDEN SIDE V2 · v0.4.25
+# HIDDEN SIDE V2 · v0.4.26
 
 A local browser-based image/video processing instrument built with p5.js 1.11.13, WebGL1 / GLSL ES 1.00.
 
 ## Base and scope
 
-v0.4.25 is a full runtime rollback to v0.4.18 (commit `1952001`), immediately before the five-minute recording change. Only version labels and service-worker cache keys differ from that baseline. This isolates video capture/import failures; the 45-second limit is deliberately restored. Later revisions remain in Git history.
+v0.4.26 restores the direct, single-video-element import path from v0.4.7 (commit `ed45ee3`), removing the detached metadata probe introduced in v0.4.8. The v0.4.18 effects, interface, photo import and 45-second recording limit are retained. The file picker selection is held until import completes. Later revisions remain in Git history.
 
 v0.4.18 is a UI-only refinement of v0.4.17. The fragment shader, the five visual engines, TRAIL/DRIFT, FOCUS logic, PNG export, the 45-second MediaRecorder workflow, and the original format limits are unchanged.
 

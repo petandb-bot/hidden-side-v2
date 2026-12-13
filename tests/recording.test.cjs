@@ -59,8 +59,26 @@ test('central import is not repurposed as cancel', () => {
 });
 
 test('rollback version and cache keys are consistent', () => {
-  assert.match(html, /V2 \/ 0\.4\.25/);
-  assert.match(html, /app\.js\?v=0425/);
-  assert.match(sw, /hidden-side-v2-0425/);
-  assert.match(sw, /app\.js\?v=0425/);
+  assert.match(html, /V2 \/ 0\.4\.26/);
+  assert.match(html, /app\.js\?v=0426/);
+  assert.match(sw, /hidden-side-v2-0426/);
+  assert.match(sw, /app\.js\?v=0426/);
+});
+
+test('video import is rolled back to the single existing playback element', () => {
+  const start = source.indexOf('// Restore the single-element video import');
+  assert.notEqual(start, -1);
+  const end = source.indexOf('state.videoReady = true;', start);
+  const branch = source.slice(start, end);
+  assert.match(branch, /const video = \$\('sourceVideo'\)/);
+  assert.equal((branch.match(/URL\.createObjectURL\(file\)/g) || []).length, 1);
+  assert.equal((branch.match(/await awaitVideoMetadata\(video\)/g) || []).length, 1);
+  assert.doesNotMatch(source.slice(source.indexOf('async function openFile'), source.indexOf('function secondsToClock')), /createElement\('video'\)|probeUrl/);
+  assert.match(branch, /setSourceDimensions\(video.videoWidth, video.videoHeight\)/);
+});
+
+test('native camera selection is not cleared before loading', () => {
+  const listener = source.slice(source.indexOf("$('fileInput').addEventListener('change'"), source.indexOf("$('playButton').addEventListener('click'"));
+  assert.ok(listener.indexOf('await openFile(f)') >= 0);
+  assert.ok(listener.indexOf("input.value=''") > listener.indexOf('await openFile(f)'));
 });
