@@ -69,8 +69,8 @@ test('central import is not repurposed as cancel', () => {
 });
 
 test('release version and service worker retirement are consistent', () => {
-  assert.match(html, /V2 \/ 0\.4\.28/);
-  assert.match(html, /app\.js\?v=0428/);
+  assert.match(html, /V2 \/ 0\.4\.29/);
+  assert.match(html, /app\.js\?v=0429/);
   assert.doesNotMatch(sw, /addEventListener\('fetch'/);
   assert.match(sw, /registration\.unregister\(\)/);
   assert.doesNotMatch(source, /serviceWorker\.register\(/);
@@ -135,28 +135,32 @@ test('timeout reports readiness and service worker state instead of assuming cod
 });
 
 function importHarness(modes, share = {}) {
-  const nodes = {}, videos = [], revoked = [], statuses = [];
+  const nodes = {}, videos = [], revoked = [], statuses = [], uploaded = [], rendered = [];
+  const stageClasses = new Set();
   const file = {name:'camera.mov', type:'video/quicktime', size:45865338};
   const doc = {
     addEventListener() {},
     getElementById(id) {
       if (id === 'sourceVideo') return nodes[id];
-      return nodes[id] ??= {style:{}, classList:{add(){}, remove(){}, contains(){return false}, toggle(){}},
+      return nodes[id] ??= {style:{}, classList:id==='stage' ? {add(v){stageClasses.add(v)},remove(v){stageClasses.delete(v)},contains(v){return stageClasses.has(v)},toggle(){}} : {add(){}, remove(){}, contains(){return false}, toggle(){}},
         setAttribute(){}, insertBefore(v){ nodes.sourceVideo = v; }};
     },
     createElement(tag) {
       assert.equal(tag, 'video');
       const mode = modes[videos.length];
+      let calls = 0;
       const video = Object.assign(new EventTarget(), {
-        readyState:0, networkState:0, paused:true, setAttribute(){}, removeAttribute(){}, load(){}, pause(){},
+        readyState:0, networkState:0, currentTime:0, paused:true, setAttribute(){}, removeAttribute(){}, load(){}, pause(){},
         remove(){delete nodes.sourceVideo;},
         play() {
-          if (mode === 'blocked') return Promise.reject({name:'NotAllowedError'});
-          if (mode === 'ok') {
+          const action = Array.isArray(mode) ? mode[Math.min(calls++, mode.length-1)] : mode;
+          if (action === 'blocked') { this.networkState=1; return Promise.reject({name:'NotAllowedError'}); }
+          if (action === 'error') { this.error={code:4}; this.dispatchEvent(new Event('error')); }
+          if (action === 'ok') {
             Object.assign(this,{readyState:2, networkState:1, videoWidth:1080, videoHeight:1920, paused:false});
             this.dispatchEvent(new Event('loadeddata'));
           }
-          if (mode === 'busy') this.networkState = 2;
+          if (action === 'busy') this.networkState = 2;
           return Promise.resolve();
         }
       });
@@ -164,11 +168,16 @@ function importHarness(modes, share = {}) {
       return video;
     }
   };
-  const run = harness({document:doc, navigator:{userAgent:'iPhone', ...share}, statuses,
-    console:{error(){}}, setTimeout:(fn,ms)=>setTimeout(fn,ms===3000?5:40),
+  const run = harness({document:doc, navigator:{userAgent:'iPhone', ...share}, statuses, uploaded, rendered, stageClasses,
+    console:{error(){},warn(){}}, setTimeout:(fn,ms)=>setTimeout(fn,ms===3000?5:40),
     URL:{createObjectURL(f){assert.equal(f,file);return 'blob:'+videos.length;},revokeObjectURL(url){revoked.push(url);}}});
-  run('gl=sourceCtx=program={}; resetFeedback=scheduleAccident=setSourceDimensions=()=>{}; setStatus=m=>statuses.push(m)');
-  return {run, file, videos, nodes, revoked, statuses};
+  run(`gl=program={}; canvas={captureStream(){}};
+    sourceCtx={drawImage(video){ uploaded.push(video); }};
+    resetFeedback=scheduleAccident=setSourceDimensions=updateAccident=()=>{};
+    uploadSource=()=>{};
+    renderFrame=()=>rendered.push({depth:state.depth, loading:stageClasses.has('is-video-loading')});
+    setStatus=m=>statuses.push(m); canRecord=()=>true;`);
+  return {run, file, videos, nodes, revoked, statuses, uploaded, rendered, stageClasses};
 }
 
 test('R0/N0 recreates the decoder once and revokes the stale URL', async () => {
@@ -180,13 +189,28 @@ test('R0/N0 recreates the decoder once and revokes the stale URL', async () => {
   assert.equal(run('state.videoReady'),true);
 });
 
-test('second stall stops automatically and preserves the exact original', async () => {
+test('second idle stall exposes normal PLAY and preserves the exact original', async () => {
   const {run,file,videos,nodes} = importHarness(['empty','empty']);
   await run('openFile')(file);
   assert.equal(videos.length,2);
   assert.equal(run('recoveryFile'),file);
   assert.equal(nodes.videoRecovery.hidden,false);
   assert.equal(nodes.importButton.disabled,false);
+  assert.equal(nodes.playButton.disabled,false);
+  assert.equal(run('state.videoReady'),false);
+});
+
+test('PLAY after R0/N0 retains the working fresh decoder path within the tap', async () => {
+  const {run,file,videos,nodes,revoked} = importHarness(['empty','empty','ok']);
+  await run('openFile')(file);
+  assert.equal(nodes.playButton.disabled,false);
+  const attempt=run('togglePlay()');
+  assert.equal(videos.length,3);
+  assert.equal(videos[2].paused,false);
+  await attempt;
+  assert.equal(run('state.element'),videos[2]);
+  assert.equal(run('state.videoReady'),true);
+  assert.deepEqual(revoked,['blob:1','blob:2']);
 });
 
 test('active loading is never restarted at the empty-state deadline', async () => {
@@ -196,22 +220,88 @@ test('active loading is never restarted at the empty-state deadline', async () =
   assert.equal(run('recoveryFile'),file);
 });
 
-test('blocked playback allows manual play and preserves source across share cancellation', async () => {
+test('blocked playback continues with normal PLAY on the same decoder and original URL', async () => {
   const shared = [];
-  const {run,file,videos,nodes} = importHarness(['blocked','ok'],{
+  const {run,file,videos,nodes,revoked,uploaded,rendered,stageClasses} = importHarness([['blocked','ok']],{
     canShare:()=>true,share:async data=>{shared.push(data.files[0]);throw {name:'AbortError'};}
   });
   await run('openFile')(file);
   assert.equal(videos.length,1);
   assert.equal(nodes.videoRecovery.hidden,false);
+  assert.equal(nodes.playButton.disabled,false);
+  assert.equal(nodes.saveButton.disabled,true);
+  assert.equal(nodes.recordButton.disabled,true);
+  assert.equal(run('state.imageReady'),false);
   await run('saveOriginal()');
   assert.equal(shared[0],file);
   assert.equal(run('recoveryFile'),file);
-  const attempt=run('openFile(recoveryFile,true)');
-  assert.equal(videos[1].paused,false);
+  const attempt=run('togglePlay()');
+  assert.equal(videos[0].paused,false);
   await attempt;
-  assert.equal(nodes.videoRecovery.hidden,true);
+  assert.equal(videos.length,1);
+  assert.deepEqual(revoked,[]);
+  assert.equal(run('state.objectUrl'),'blob:1');
+  assert.equal(run('state.element'),videos[0]);
   assert.equal(run('state.videoReady'),true);
+  assert.equal(nodes.videoRecovery.hidden,true);
+  assert.equal(nodes.saveButton.disabled,false);
+  assert.equal(nodes.recordButton.disabled,false);
+  assert.deepEqual(uploaded,[videos[0]]);
+  assert.equal(rendered[0].loading,true);
+  assert.equal(stageClasses.has('is-video-loading'),false);
+  assert.equal(videos[0].controls,false);
+});
+
+test('automatic import activates GPU controls before revealing processed preview', async () => {
+  const {run,file,videos,nodes,uploaded,rendered,stageClasses} = importHarness(['ok']);
+  await run('openFile')(file);
+  assert.deepEqual(uploaded,[videos[0]]);
+  assert.equal(rendered[0].loading,true);
+  assert.equal(stageClasses.has('is-video-loading'),false);
+  assert.equal(nodes.recordButton.disabled,false);
+  assert.equal(nodes.saveButton.disabled,false);
+  assert.equal(run('state.sourceFile'),file);
+  assert.equal(nodes.videoRecovery.hidden,true);
+});
+
+test('late native decoding advances to processing without a manual tap', async () => {
+  const {run,file,videos,nodes,uploaded} = importHarness(['busy']);
+  await run('openFile')(file);
+  Object.assign(videos[0],{readyState:2,videoWidth:1080,videoHeight:1920});
+  run('draw()');
+  assert.equal(run('state.videoReady'),true);
+  assert.equal(nodes.videoRecovery.hidden,true);
+  assert.deepEqual(uploaded,[videos[0]]);
+});
+
+test('temporary frame read failure does not block editing of the last GPU frame', async () => {
+  const {run,file,videos,rendered,nodes} = importHarness(['ok']);
+  await run('openFile')(file);
+  videos[0].currentTime=1;
+  run("state.depth=.87; sourceCtx.drawImage=()=>{throw Error('temporary video frame failure')}; draw()");
+  assert.equal(rendered.at(-1).depth,.87);
+  assert.equal(run('state.frameDirty'),true);
+  assert.equal(nodes.recordButton.disabled,false);
+  run('sourceCtx.drawImage=()=>{}; draw()');
+  assert.equal(run('state.frameDirty'),false);
+  assert.equal(run('state.frameTime'),1);
+  assert.equal(run('state.videoFrameError'),false);
+});
+
+test('failed first GPU upload cannot expose raw playback as a ready source', async () => {
+  const {run,file,nodes,stageClasses} = importHarness(['ok']);
+  run("sourceCtx.drawImage=()=>{throw Error('frame extraction failed')}");
+  await run('openFile')(file);
+  assert.equal(run('state.imageReady'),false);
+  assert.equal(run('state.videoReady'),false);
+  assert.equal(nodes.saveButton.disabled,true);
+  assert.equal(nodes.recordButton.disabled,true);
+  assert.equal(stageClasses.has('is-video-loading'),false);
+  assert.equal(run('recoveryFile'),file);
+});
+
+test('separate TRY PLAY action has been removed', () => {
+  assert.doesNotMatch(html, /TRY PLAY|id="retryVideo"/);
 });
 
 test('unsupported share falls back to the unmodified video download', async () => {

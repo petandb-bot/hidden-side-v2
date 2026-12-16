@@ -1,12 +1,14 @@
-# HIDDEN SIDE V2 · v0.4.28
+# HIDDEN SIDE V2 · v0.4.29
 
 A local browser-based image/video processing instrument built with p5.js 1.11.13, WebGL1 / GLSL ES 1.00.
 
 ## Import recovery
 
-If a video never starts loading, the app retries once after three seconds. If playback is blocked or import fails, tap **TRY PLAY** or **SAVE ORIGINAL**. Save the original before selecting another file or leaving the page. Sharing uses the unmodified file and falls back to a file download where possible. The temporary reference cannot survive page reloads or browser termination. No automatic Photos backup is performed.
+Video import starts automatically and goes directly to the processed preview after the first frame is uploaded to the GPU. If native playback requires a tap, use the normal **PLAY** button; it continues the same decoder, or restarts it once if native loading never began. **SAVE ORIGINAL** is shown only if import needs recovery. It shares the unmodified video or falls back to a file download. Save it before selecting another file or leaving the page. No automatic Photos backup is performed.
 
 ## Base and scope
+
+v0.4.29 removes the separate TRY PLAY flow, keeps the selected native video for a manual PLAY when necessary, and waits for the first GPU frame before enabling editing/export. Transient frame extraction errors no longer prevent rendering of an already uploaded frame. Recording and processing settings are unchanged.
 
 v0.4.28 replaces the initially hidden playback element with a fresh native video attached visibly to the stage, starts playback directly from the selected file as verified in diagnostic test D, and retains that same element for GPU processing. Five-minute recording and the prior service worker retirement remain unchanged.
 
