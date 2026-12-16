@@ -2,6 +2,10 @@
 
 A local browser-based image/video processing instrument built with p5.js 1.11.13, WebGL1 / GLSL ES 1.00.
 
+## Import recovery
+
+If a video never starts loading, the app retries once after three seconds. If playback is blocked or import fails, tap **TRY PLAY** or **SAVE ORIGINAL**. Save the original before selecting another file or leaving the page. Sharing uses the unmodified file and falls back to a file download where possible. The temporary reference cannot survive page reloads or browser termination. No automatic Photos backup is performed.
+
 ## Base and scope
 
 v0.4.28 replaces the initially hidden playback element with a fresh native video attached visibly to the stage, starts playback directly from the selected file as verified in diagnostic test D, and retains that same element for GPU processing. Five-minute recording and the prior service worker retirement remain unchanged.

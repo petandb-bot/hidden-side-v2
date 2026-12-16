@@ -361,3 +361,8 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 1px s
 #sourceVideo { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; z-index:0; pointer-events:none; }
 #stage #canvas-host { z-index:1; background:var(--stage); }
 #stage.is-video-loading #sourceVideo { z-index:2; }
+
+#videoRecovery { position:absolute; z-index:8; bottom:35px; left:10px; right:10px; display:flex; gap:8px; justify-content:center; }
+#videoRecovery button { min-height:44px; background:#241f29; padding:8px 10px; letter-spacing:.07em; }
+#videoRecovery:not([hidden]) ~ .stage-feedback { bottom:86px; }
+#stage.is-video-loading .empty-state { display:none !important; }
