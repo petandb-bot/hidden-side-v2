@@ -1,4 +1,4 @@
-/* HIDDEN SIDE v0.4.27 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
+/* HIDDEN SIDE v0.4.28 / V2 | p5.js 1.11.13 | WebGL1 | local GPU processing */
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -907,7 +907,11 @@ function resizePreview() {
 function clearPreviousSource() {
   if (state.isRecording) stopRecording();
   const video=$('sourceVideo');
-  video.pause(); video.onended=null; video.removeAttribute('src'); video.load();
+  if (video) {
+    video.pause(); video.onended=null; video.ontimeupdate=null;
+    video.removeAttribute('src'); video.load(); video.remove();
+  }
+  $('stage').classList.remove('is-video-loading');
   if (state.objectUrl) {URL.revokeObjectURL(state.objectUrl); state.objectUrl=null;}
   if (typeof ImageBitmap !== 'undefined' && state.element instanceof ImageBitmap) state.element.close();
   state.sourceGeneration++;
@@ -1021,46 +1025,108 @@ async function decodePhoto(file) {
   }
 }
 
-function awaitVideoMetadata(video, start = () => {}, timeoutMs = 25000, isCurrent = () => true) {
+function awaitVideoFrame(video, start = () => {}, timeoutMs = 25000, isCurrent = () => true, retryEmpty = false) {
   // 診断ページと同様、イベント未発火でも readyState と寸法で読み込みを確認する。
   return new Promise((resolve, reject) => {
-    const events = ['loadedmetadata', 'loadeddata', 'canplay', 'suspend', 'error'];
-    let timer, poll, settled = false;
+    const events = ['loadstart','loadedmetadata','loadeddata','canplay','playing','stalled','suspend','error'];
+    let timer, poll, emptyTimer, settled = false, began = false;
     const detail = () => 'R' + video.readyState + '/N' + video.networkState +
+      '/SRC ' + (video.getAttribute?.('src') ? 'SET' : 'NONE') +
       '/SW ' + (navigator.serviceWorker?.controller ? 'ON' : 'OFF');
     const finish = error => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer); clearInterval(poll);
+      clearTimeout(timer); clearTimeout(emptyTimer); clearInterval(poll);
       events.forEach(event => video.removeEventListener(event, check));
       if (error) reject(error); else resolve();
     };
     const check = event => {
       if (!isCurrent()) return finish(new Error('IMPORT SUPERSEDED'));
+      if (event?.type === 'loadstart' || video.readyState > 0 || video.networkState === 2) began = true;
       if (video.error || event?.type === 'error') {
         return finish(new Error('VIDEO DECODE FAILED · CODE ' + (video.error?.code || '?') + ' · ' + detail()));
       }
-      if (video.readyState >= 1 && video.videoWidth > 0 && video.videoHeight > 0) finish();
+      if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) finish();
     };
     events.forEach(event => video.addEventListener(event, check));
     timer = setTimeout(() => finish(new Error('VIDEO LOAD TIMEOUT · ' + detail())), timeoutMs);
     poll = setInterval(check, 200);
-    try { start(); check(); } catch (error) { finish(error); }
+    // 読み込みが一度も始まらない場合だけ、要素を一度作り直す。
+    if (retryEmpty) emptyTimer = setTimeout(() => {
+      if (!began && isCurrent() && video.readyState === 0 && video.networkState === 0 && !document.hidden)
+        finish(Object.assign(new Error('VIDEO NOT STARTED'), {retryEmpty:true}));
+    }, 3000);
+    const blocked = error => {
+      if (error?.name === 'NotAllowedError' && video.readyState < 2)
+        finish(new Error('PRESS TRY PLAY'));
+    };
+    try { start()?.catch(blocked); check(); }
+    catch (error) { if (error.name === 'NotAllowedError') blocked(error); else finish(error); }
   });
 }
 
-async function openFile(file) {
-  if (!file || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting) return;
-  if (!gl || !sourceCtx || !program || state.renderingError) {
-    setStatus('WEBGL INIT FAILED — RELOAD', true);
-    return;
+// 診断Dの手順と同じ：新しい動画要素を実際に表示し、src 設定直後に再生を開始する。
+// 読み込み中はネイティブ動画、準備完了後は同じ動画をWebGLの入力として利用する。
+function createNativeVideo() {
+  const video = document.createElement('video');
+  video.id = 'sourceVideo';
+  video.muted = true;
+  video.defaultMuted = true;
+  video.playsInline = true;
+  video.setAttribute('webkit-playsinline', '');
+  video.setAttribute('aria-hidden', 'true');
+  video.preload = 'auto';
+  video.controls = true;
+  video.loop = false;
+  $('stage').classList.add('is-video-loading');
+  $('stage').insertBefore(video, $('canvas-host'));
+  return video;
+}
+
+async function loadNativeVideo(video, file, ticket, retryEmpty = false) {
+  state.objectUrl = URL.createObjectURL(file);
+  await awaitVideoFrame(video, () => {
+    video.src = state.objectUrl;
+    return video.play();
+  }, 25000, () => ticket === state.importGeneration, retryEmpty);
+}
+
+// 失敗した原本のみをページ内で保持。共有のキャンセル後も再操作できる。
+let recoveryFile = null;
+let importingVideo = false;
+function showRecovery(file) {
+  recoveryFile = file;
+  $('videoRecovery').hidden = !file;
+}
+async function saveOriginal() {
+  const file = recoveryFile;
+  if (!file) return;
+  try {
+    if (navigator.share && navigator.canShare?.({files:[file]})) {
+      await navigator.share({files:[file]});
+      return;
+    }
+  } catch (error) {
+    if (error.name === 'AbortError') return;
   }
+  try { downloadBlob(file, file.name || 'original.mov'); }
+  catch { setStatus('ORIGINAL UNAVAILABLE', true); }
+}
+
+async function openFile(file, manual = false) {
+  if (!file || importingVideo || state.isRecording || state.recordStarting || state.recordStopping || state.isExporting) return;
   if (file.size === 0) { setStatus('EMPTY FILE', true); return; }
   const name = file.name || 'untitled';
   const isVideo = /^video\//i.test(file.type || '') || /\.(mov|mp4|m4v|webm)$/i.test(name);
   const isImage = /^image\//i.test(file.type || '') ||
     /\.(heic|heif|avif|png|jpe?g|webp|gif|bmp|tiff?)$/i.test(name);
   if (!isVideo && !isImage) { setStatus('UNSUPPORTED MEDIA TYPE', true); return; }
+  if (recoveryFile) showRecovery(null);
+  if (!gl || !sourceCtx || !program || state.renderingError) {
+    if (isVideo) showRecovery(file);
+    setStatus('WEBGL INIT FAILED — RELOAD', true);
+    return;
+  }
   const ticket = ++state.importGeneration;
   setStatus(isVideo ? 'LOADING VIDEO' : 'DECODING IMAGE');
   let prepared = null;
@@ -1093,25 +1159,30 @@ async function openFile(file) {
       syncRecordControls(false);
       setStatus(canRecord() ? 'IMAGE READY' : 'IMAGE READY / RECORD UNSUPPORTED');
     } else {
-      // Restore the single-element video import used in v0.4.7.
-      // Do not open and discard a separate decoder for native camera files.
-      clearPreviousSource();
-      videoCommitted = true;
-      state.type = 'video';
-      state.fileName = name;
-      const video = $('sourceVideo');
-      state.element = video;
-      state.objectUrl = URL.createObjectURL(file);
-      video.loop = false;
-      video.muted = true;
-      video.playsInline = true;
-      await awaitVideoMetadata(video, () => {
-        video.src = state.objectUrl;
-        video.load();
-      }, 25000, () => ticket === state.importGeneration);
+      // ファイル選択や手動再生の操作から、非同期処理を挟まず play() を呼ぶ。
+      importingVideo = true;
+      $('importButton').disabled = true;
+      let video;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        clearPreviousSource();
+        videoCommitted = true;
+        state.type = 'video';
+        state.fileName = name;
+        video = createNativeVideo();
+        state.element = video;
+        try {
+          await loadNativeVideo(video, file, ticket, !manual && attempt === 0);
+          break;
+        } catch (error) {
+          if (!error.retryEmpty || attempt || manual || ticket !== state.importGeneration) throw error;
+          setStatus('RETRYING VIDEO');
+        }
+      }
       if (ticket !== state.importGeneration) return;
       video.loop = true;
+      video.controls = false;
       setSourceDimensions(video.videoWidth, video.videoHeight);
+      $('stage').classList.remove('is-video-loading');
       state.imageReady = true;
       state.videoReady = true;
       state.frameDirty = true;
@@ -1137,14 +1208,11 @@ async function openFile(file) {
       $('saveButton').disabled = false;
       $('playLabel').textContent = 'PAUSE';
       $('playIcon').textContent = 'Ⅱ';
-      let started = true;
-      try { await withTimeout(video.play(), 5000, 'VIDEO PLAYBACK TIMEOUT'); } catch {
-        if (ticket !== state.importGeneration) return;
-        started = false;
+      const started = !video.paused;
+      if (!started) {
         $('playLabel').textContent = 'PLAY';
         $('playIcon').textContent = '▶';
       }
-      if (ticket !== state.importGeneration) return;
       syncRecordControls(false);
       setStatus(started ? 'VIDEO READY' : 'VIDEO READY / PRESS PLAY');
     }
@@ -1161,7 +1229,13 @@ async function openFile(file) {
       $('assetName').textContent = 'NO SOURCE LOADED';
       $('timecode').textContent = '';
     }
+    if (isVideo) showRecovery(file);
     setStatus(`IMPORT FAILED · ${error.message}`, true);
+  } finally {
+    if (isVideo) {
+      importingVideo = false;
+      syncRecordControls(false);
+    }
   }
 }
 
@@ -1889,13 +1963,26 @@ function bindEvents() {
   });
   $('renderQuality').addEventListener('change',e=>changeQuality(e.target.value));
   $('outputQuality').addEventListener('change',e=>changeOutputQuality(e.target.value));
-  $('importButton').addEventListener('click',()=>{if(!state.isRecording && !state.recordStarting)$('fileInput').click();});
-  $('emptyImport').addEventListener('click',()=>$('fileInput').click());
+  const allowReplacement = () => !recoveryFile ||
+    confirm('Replace the previous video? Save the original first if needed.');
+  const chooseFile = () => {
+    if (!importingVideo && !state.isRecording && !state.recordStarting && allowReplacement())
+      $('fileInput').click();
+  };
+  $('importButton').addEventListener('click', chooseFile);
+  $('emptyImport').addEventListener('click', chooseFile);
+  $('retryVideo').addEventListener('click', async () => {
+    const file = recoveryFile;
+    if (!file) return;
+    await openFile(file, true);
+    if (!recoveryFile && $('fileInput').files?.[0] === file) $('fileInput').value = '';
+  });
+  $('saveOriginal').addEventListener('click', saveOriginal);
   $('fileInput').addEventListener('change',async event=>{
     const input=event.target;
     const f=input.files?.[0];
     if(f)await openFile(f);
-    if(input.files?.[0]===f) input.value='';
+    if(input.files?.[0]===f && recoveryFile!==f) input.value='';
   });
   $('playButton').addEventListener('click',togglePlay);
   $('saveButton').addEventListener('click',saveStill);
@@ -1924,7 +2011,7 @@ function bindEvents() {
   $('previewExpand').addEventListener('click',()=>togglePreviewFocus());
   $('stage').addEventListener('dragover',event=>event.preventDefault());
   $('stage').addEventListener('drop',event=>{
-    event.preventDefault();if(event.dataTransfer?.files?.[0])openFile(event.dataTransfer.files[0]);
+    event.preventDefault();if(event.dataTransfer?.files?.[0] && allowReplacement())openFile(event.dataTransfer.files[0]);
   });
   window.addEventListener('resize',resizePreview,{passive:true});
   if (typeof ResizeObserver!=='undefined') new ResizeObserver(resizePreview).observe($('stage'));
